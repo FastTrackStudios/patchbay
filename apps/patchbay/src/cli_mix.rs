@@ -18,10 +18,10 @@
 use std::fmt::Write as _;
 use std::io::Write as _;
 
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 use patchbay::proto::{
     HostTargets, MixConfig, MixMeters, MixOutputConfig, MixSourceConfig, MixView,
-    PatchbayServiceClient, default_map, source_kind,
+    PatchbayServiceClient, VoiceProcessing, default_map, denoise_kind, source_kind,
 };
 
 use crate::ok_or_msg;
@@ -48,6 +48,9 @@ pub enum MixCmd {
         /// Mix channel count.
         #[arg(long, default_value_t = 2)]
         channels: u32,
+        /// Voice processing for every `input:` source (see `mix process`).
+        #[arg(long, value_enum)]
+        process: Option<ProcessPreset>,
     },
     /// Add a source to a mix.
     AddSource {
@@ -61,6 +64,36 @@ pub enum MixCmd {
         /// only.
         #[arg(long)]
         exclusive: bool,
+        /// Voice processing (`input:` sources; see `mix process`).
+        #[arg(long, value_enum)]
+        process: Option<ProcessPreset>,
+    },
+    /// Voice processing on an input source, before it is mixed: echo
+    /// cancellation against what the Mac plays (so speakers can stay on),
+    /// denoise and auto gain. Example: `mix process Voice 1 voice`.
+    /// Changing it restarts the mix (a moment of silence).
+    Process {
+        name: String,
+        /// 1-based source index, as `show` lists them.
+        index: usize,
+        /// `voice`: echo cancellation + DeepFilterNet + auto gain (~50 ms);
+        /// `voice-light`: the same with WebRTC's lighter denoiser
+        /// (~20 ms); `off`: untouched.
+        #[arg(value_enum)]
+        preset: ProcessPreset,
+        /// Use this denoiser instead of the preset's.
+        #[arg(long, value_enum)]
+        denoise: Option<DenoiseArg>,
+        /// Cancel only this app's audio (name or bundle id) instead of
+        /// everything the Mac plays.
+        #[arg(long)]
+        echo_reference: Option<String>,
+        /// No echo cancellation.
+        #[arg(long)]
+        no_echo_cancel: bool,
+        /// No auto gain.
+        #[arg(long)]
+        no_auto_gain: bool,
     },
     /// Add an output to a mix.
     AddOutput { name: String, output: String },
@@ -97,6 +130,85 @@ pub enum MixCmd {
     },
     /// Apps and devices mixes can use on this machine.
     Targets,
+}
+
+/// A voice-processing preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ProcessPreset {
+    /// Echo cancellation + `DeepFilterNet` + auto gain.
+    Voice,
+    /// Echo cancellation + WebRTC's denoiser + auto gain.
+    VoiceLight,
+    /// No processing.
+    Off,
+}
+
+impl ProcessPreset {
+    /// The processing it stands for (`None` = off).
+    fn processing(self) -> Option<VoiceProcessing> {
+        match self {
+            Self::Voice => Some(VoiceProcessing::default()),
+            Self::VoiceLight => Some(VoiceProcessing::light()),
+            Self::Off => None,
+        }
+    }
+}
+
+/// A denoiser, for `mix process --denoise`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DenoiseArg {
+    Deepfilter,
+    Webrtc,
+    Off,
+}
+
+impl DenoiseArg {
+    const fn kind(self) -> &'static str {
+        match self {
+            Self::Deepfilter => denoise_kind::DEEPFILTER,
+            Self::Webrtc => denoise_kind::WEBRTC,
+            Self::Off => denoise_kind::OFF,
+        }
+    }
+}
+
+/// How `mix process` adjusts its preset.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ProcessTweaks {
+    denoise: Option<DenoiseArg>,
+    /// Bundle id of the app to cancel (resolved).
+    echo_reference: Option<String>,
+    no_echo_cancel: bool,
+    no_auto_gain: bool,
+}
+
+/// `preset` with `tweaks` applied (`None` = off).
+fn processing(preset: ProcessPreset, tweaks: &ProcessTweaks) -> Option<VoiceProcessing> {
+    let mut p = preset.processing()?;
+    if let Some(d) = tweaks.denoise {
+        d.kind().clone_into(&mut p.denoise);
+    }
+    if let Some(app) = &tweaks.echo_reference {
+        p.echo_reference.clone_from(app);
+    }
+    p.echo_cancel &= !tweaks.no_echo_cancel;
+    p.auto_gain &= !tweaks.no_auto_gain;
+    Some(p)
+}
+
+/// Set `source`'s processing, refusing kinds it doesn't apply to.
+fn set_processing(
+    source: &mut MixSourceConfig,
+    processing: Option<VoiceProcessing>,
+) -> eyre::Result<()> {
+    if processing.is_some() && !source.is_input() {
+        eyre::bail!(
+            "voice processing applies to `input:` sources (a microphone), not `{}`",
+            source.kind
+        );
+    }
+    source.processing = processing;
+    Ok(())
 }
 
 fn print_json<T: serde::Serialize>(v: &T) -> eyre::Result<()> {
@@ -208,6 +320,7 @@ fn parse_source(
                 gain_db,
                 muted: false,
                 exclusive,
+                processing: None,
             });
         }
         source_kind::INPUT => (kind, resolve_device(targets, rest, false)?),
@@ -225,6 +338,7 @@ fn parse_source(
         gain_db,
         muted: false,
         exclusive: false,
+        processing: None,
     })
 }
 
@@ -308,6 +422,16 @@ fn print_mix(v: &MixView, targets: Option<&HostTargets>) {
             // Worth saying out loud: it silences the app elsewhere.
             if s.exclusive { " EXCLUSIVE" } else { "" },
         );
+        if let Some(p) = &s.processing {
+            // The live line (latency, CPU) when running, else the config.
+            let live = st
+                .map(|st| st.processing.as_str())
+                .filter(|l| !l.is_empty());
+            println!(
+                "           voice: {}",
+                live.map_or_else(|| p.summary(), str::to_owned)
+            );
+        }
     }
     for (i, o) in v.config.outputs.iter().enumerate() {
         let clock = v.outputs.get(i).is_some_and(|o| o.clock);
@@ -415,15 +539,27 @@ pub async fn run(c: &PatchbayServiceClient, cmd: MixCmd, json: bool) -> eyre::Re
             sources,
             outputs,
             channels,
+            process,
         } => {
             let t = targets().await?;
+            let mut sources = sources
+                .iter()
+                .map(|s| parse_source(&t, s, 0.0, false))
+                .collect::<eyre::Result<Vec<_>>>()?;
+            if let Some(preset) = process {
+                let mut inputs = sources.iter_mut().filter(|s| s.is_input()).peekable();
+                eyre::ensure!(
+                    inputs.peek().is_some(),
+                    "--process needs an `input:` source (a microphone)"
+                );
+                for s in inputs {
+                    s.processing = preset.processing();
+                }
+            }
             let cfg = MixConfig {
                 name,
                 channels,
-                sources: sources
-                    .iter()
-                    .map(|s| parse_source(&t, s, 0.0, false))
-                    .collect::<eyre::Result<_>>()?,
+                sources,
                 outputs: outputs
                     .iter()
                     .map(|o| parse_output(&t, o))
@@ -437,11 +573,38 @@ pub async fn run(c: &PatchbayServiceClient, cmd: MixCmd, json: bool) -> eyre::Re
             source,
             gain,
             exclusive,
+            process,
         } => {
             let t = targets().await?;
             let mut cfg = find(c, &name).await?.config;
-            cfg.sources
-                .push(parse_source(&t, &source, gain, exclusive)?);
+            let mut src = parse_source(&t, &source, gain, exclusive)?;
+            set_processing(&mut src, process.and_then(ProcessPreset::processing))?;
+            cfg.sources.push(src);
+            save(c, cfg, json, Some(&t)).await?;
+        }
+        MixCmd::Process {
+            name,
+            index,
+            preset,
+            denoise,
+            echo_reference,
+            no_echo_cancel,
+            no_auto_gain,
+        } => {
+            let t = targets().await?;
+            let mut cfg = find(c, &name).await?.config;
+            let i = index0(index)?;
+            let tweaks = ProcessTweaks {
+                denoise,
+                echo_reference: echo_reference.map(|a| resolve_app(&t, &a)).transpose()?,
+                no_echo_cancel,
+                no_auto_gain,
+            };
+            let source = cfg
+                .sources
+                .get_mut(i)
+                .ok_or_else(|| eyre::eyre!("no source {index}"))?;
+            set_processing(source, processing(preset, &tweaks))?;
             save(c, cfg, json, Some(&t)).await?;
         }
         MixCmd::AddOutput { name, output } => {
@@ -910,4 +1073,45 @@ pub async fn run_listen(
         println!("\nthis machine only — `patchbay listen lan` opens it to the network");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_and_tweaks() {
+        let none = ProcessTweaks::default();
+        assert_eq!(processing(ProcessPreset::Off, &none), None);
+        assert_eq!(
+            processing(ProcessPreset::Voice, &none),
+            Some(VoiceProcessing::default())
+        );
+        let p = processing(
+            ProcessPreset::Voice,
+            &ProcessTweaks {
+                denoise: Some(DenoiseArg::Webrtc),
+                echo_reference: Some("com.google.Chrome".into()),
+                no_echo_cancel: false,
+                no_auto_gain: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(p.denoise, denoise_kind::WEBRTC);
+        assert_eq!(p.echo_reference, "com.google.Chrome");
+        assert!(p.echo_cancel && !p.auto_gain);
+    }
+
+    #[test]
+    fn processing_is_for_inputs_only() {
+        let mut mic = MixSourceConfig::input("Insta360_UID");
+        set_processing(&mut mic, Some(VoiceProcessing::default())).unwrap();
+        assert!(mic.processing.is_some());
+        set_processing(&mut mic, None).unwrap();
+        assert!(mic.processing.is_none());
+        let mut app = MixSourceConfig::app("com.cockos.reaper");
+        assert!(set_processing(&mut app, Some(VoiceProcessing::default())).is_err());
+        // Turning it off is always fine.
+        set_processing(&mut app, None).unwrap();
+    }
 }

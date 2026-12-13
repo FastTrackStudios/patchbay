@@ -42,10 +42,10 @@ mod platform {
 
     use crate::coreaudio::survey::Survey;
     use crate::host::{
-        AppSelector, ChannelMap, HostError, MonitorSpec, SourceKind, SourceSpec, TapMute,
-        VirtualDeviceSpec,
+        AppSelector, ChannelMap, Denoise, EchoReference, HostError, MonitorSpec, SourceKind,
+        SourceSpec, TapMute, VirtualDeviceSpec, VoiceSpec,
     };
-    use crate::proto::{MixConfig, source_kind};
+    use crate::proto::{MixConfig, VoiceProcessing, denoise_kind, source_kind};
 
     pub(super) use crate::coreaudio::Mix as Running;
 
@@ -57,6 +57,36 @@ mod platform {
         } else {
             ChannelMap::parse(s.trim())
         }
+    }
+
+    /// A source's saved processing → the host's. `None` when nothing is
+    /// switched on (the source then passes through untouched).
+    pub(super) fn voice(p: &VoiceProcessing) -> Result<Option<VoiceSpec>, HostError> {
+        let denoise = match p.denoise.as_str() {
+            denoise_kind::DEEPFILTER => Denoise::DeepFilter,
+            denoise_kind::WEBRTC => Denoise::WebRtc,
+            denoise_kind::OFF | "" => Denoise::Off,
+            other => {
+                return Err(HostError::InvalidSpec(format!(
+                    "denoise `{other}` (deepfilter, webrtc, off)"
+                )));
+            }
+        };
+        let echo = p.echo_cancel.then(|| {
+            if p.echo_reference.is_empty() {
+                EchoReference::SystemAudio
+            } else {
+                EchoReference::App {
+                    app: AppSelector::BundleId(p.echo_reference.clone()),
+                }
+            }
+        });
+        let spec = VoiceSpec {
+            echo,
+            denoise,
+            auto_gain: p.auto_gain,
+        };
+        Ok(spec.does_anything().then_some(spec))
     }
 
     /// Config → host spec.
@@ -98,6 +128,10 @@ mod platform {
                     channel_map: map(&s.map)?,
                     volume: super::db_to_gain(s.gain_db),
                     enabled: !s.muted,
+                    processing: match &s.processing {
+                        Some(p) => voice(p)?,
+                        None => None,
+                    },
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -131,20 +165,37 @@ mod platform {
     /// changes, the mix is rebuilt.
     pub(super) fn signature(cfg: &MixConfig, host: &Survey) -> String {
         let present = |uid: &str| host.devices.iter().any(|d| d.uid == uid);
+        let pids_of = |bundle: &str| {
+            let mut pids: Vec<i32> = host
+                .processes
+                .iter()
+                .filter(|p| {
+                    p.bundle_id
+                        .as_deref()
+                        .is_some_and(|b| crate::host::bundle_matches(bundle, b))
+                })
+                .map(|p| p.pid)
+                .collect();
+            pids.sort_unstable();
+            pids
+        };
         let mut sig = String::new();
         for s in &cfg.sources {
+            // An app echo reference is a tap on that app: follow it too.
+            if let Some(p) = s
+                .processing
+                .as_ref()
+                .filter(|p| !p.echo_reference.is_empty())
+            {
+                let _ = write!(
+                    sig,
+                    "ref:{}={:?};",
+                    p.echo_reference,
+                    pids_of(&p.echo_reference)
+                );
+            }
             if s.kind == source_kind::APP {
-                let mut pids: Vec<i32> = host
-                    .processes
-                    .iter()
-                    .filter(|p| {
-                        p.bundle_id
-                            .as_deref()
-                            .is_some_and(|b| crate::host::bundle_matches(&s.target, b))
-                    })
-                    .map(|p| p.pid)
-                    .collect();
-                pids.sort_unstable();
+                let pids = pids_of(&s.target);
                 if !s.device.is_empty() {
                     let _ = write!(sig, "{}={};", s.device, present(&s.device));
                 }
@@ -172,10 +223,12 @@ mod platform {
         Vec<crate::proto::MixOutputStatus>,
     ) {
         let info = r.info();
+        let processing = r.processing();
         (
             info.sources
                 .iter()
-                .map(|s| crate::proto::MixSourceStatus {
+                .zip(processing)
+                .map(|(s, processing)| crate::proto::MixSourceStatus {
                     label: s
                         .processes
                         .first()
@@ -183,6 +236,7 @@ mod platform {
                     active: s.active,
                     reason: s.reason.clone().unwrap_or_default(),
                     channels: s.channels,
+                    processing: processing.unwrap_or_default(),
                 })
                 .collect(),
             info.monitors
@@ -795,6 +849,46 @@ async fn supervise(
 #[cfg(test)]
 mod tests {
     use super::db_to_gain;
+
+    /// Saved processing → the host's spec (macOS: the only place it runs).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn processing_config_becomes_a_voice_spec() {
+        use super::platform::voice;
+        use crate::host::{AppSelector, Denoise, EchoReference};
+        use crate::proto::VoiceProcessing;
+        let v = voice(&VoiceProcessing::default()).unwrap().unwrap();
+        assert_eq!(v.echo, Some(EchoReference::SystemAudio));
+        assert_eq!(v.denoise, Denoise::DeepFilter);
+        assert!(v.auto_gain);
+        let v = voice(&VoiceProcessing {
+            echo_reference: "com.google.Chrome".into(),
+            ..VoiceProcessing::light()
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            v.echo,
+            Some(EchoReference::App {
+                app: AppSelector::BundleId("com.google.Chrome".into())
+            })
+        );
+        assert_eq!(v.denoise, Denoise::WebRtc);
+        let nothing = VoiceProcessing {
+            echo_cancel: false,
+            denoise: "off".into(),
+            auto_gain: false,
+            ..VoiceProcessing::default()
+        };
+        assert_eq!(voice(&nothing).unwrap(), None);
+        assert!(
+            voice(&VoiceProcessing {
+                denoise: "rnnoise".into(),
+                ..VoiceProcessing::default()
+            })
+            .is_err()
+        );
+    }
 
     #[test]
     fn db_conversion() {

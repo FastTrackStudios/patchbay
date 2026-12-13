@@ -16,15 +16,27 @@
 //! scratch buffer, no locks, no allocation. Gains and enables are
 //! atomics and change live; changing *which* sources exist rebuilds the
 //! mix.
+//!
+//! A source with voice processing (a mic: echo cancellation, denoise,
+//! auto gain — [`crate::voice`]) is the one exception to "only sums": its
+//! channels go to a worker thread through lock-free rings and come back
+//! processed a fixed few milliseconds later, as one mono voice summed
+//! wherever the source's map sends it. Its echo reference (the system
+//! tap, without Patchbay's own output) is one more tap in the same
+//! aggregate, so mic and reference share one clock.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use crate::host::{AppInfo, Gain, HostError, SourceKind, VirtualDeviceSpec};
+use crate::host::{
+    AppInfo, Denoise, EchoReference, Gain, HostError, SourceKind, SourceSpec, VirtualDeviceSpec,
+    VoiceSpec,
+};
+use crate::voice::{self, IoSide, Lane, VoiceChain};
 use serde::Serialize;
 
 use crate::coreaudio::ffi::hal::{self, DeviceFacts, ProcessFacts};
-use crate::coreaudio::ffi::ioproc::{Buffers, BuffersMut, IoProc, Render};
+use crate::coreaudio::ffi::ioproc::{BufferMut, Buffers, BuffersMut, IoProc, Render};
 use crate::coreaudio::ffi::tap::{AggregateDevice, Mute, ProcessTap};
 
 /// State of one source of a running mix.
@@ -43,6 +55,9 @@ pub struct MixSourceState {
     pub reason: Option<String>,
     /// Captured processes (app sources).
     pub processes: Vec<AppInfo>,
+    /// Voice processing: what runs (and anything that runs differently
+    /// from what was asked), or why it is off. `None` = not asked for.
+    pub processing: Option<String>,
 }
 
 /// State of one monitor (output) of a running mix.
@@ -85,6 +100,8 @@ pub struct MixInfo {
 pub struct Mix {
     _io: IoProc<MixRender>,
     render: Arc<MixRender>,
+    /// Voice workers; joined after the IO thread has stopped.
+    voices: Vec<VoiceLane>,
     _aggregate: AggregateDevice,
     _taps: Vec<ProcessTap>,
     info: MixInfo,
@@ -157,6 +174,36 @@ struct Route {
     monitor: usize,
 }
 
+/// A processed source on the IO thread: where its voice comes from, where
+/// the processed voice goes, and its end of the worker's rings.
+struct VoiceRender {
+    source: usize,
+    /// The source channels its map uses, averaged into the mono voice.
+    capture: Box<[Slot]>,
+    /// The echo reference's channels, averaged; empty without AEC.
+    reference: Box<[Slot]>,
+    /// Every monitor channel the source's map reaches.
+    routes: Box<[VoiceRoute]>,
+    /// Only the IO thread takes it (`try_lock`: never contended).
+    io: Mutex<IoSide>,
+}
+
+/// One `voice → monitor channel` path.
+#[derive(Debug, Clone, Copy)]
+struct VoiceRoute {
+    dst: Slot,
+    monitor: usize,
+}
+
+/// A processed source's worker, and what to say about it.
+struct VoiceLane {
+    source: usize,
+    rate: u32,
+    /// What runs: `echo-cancel + deepfilter + auto-gain` and any notes.
+    summary: String,
+    lane: Lane,
+}
+
 /// A source's input buffers, for metering.
 #[derive(Debug, Clone)]
 struct SourceMeter {
@@ -168,6 +215,7 @@ struct SourceMeter {
 /// Shared with the IO thread; immutable except for atomics.
 struct MixRender {
     routes: Box<[Route]>,
+    voices: Box<[VoiceRender]>,
     /// `f32` bits of each source's linear gain.
     source_gain: Box<[AtomicU32]>,
     source_on: Box<[AtomicBool]>,
@@ -186,12 +234,14 @@ impl MixRender {
     fn new(
         spec: &VirtualDeviceSpec,
         routes: Vec<Route>,
+        voices: Vec<VoiceRender>,
         meters: Vec<SourceMeter>,
         peak_count: usize,
         monitor_slots: Vec<Vec<Slot>>,
     ) -> Self {
         Self {
             routes: routes.into_boxed_slice(),
+            voices: voices.into_boxed_slice(),
             source_gain: spec
                 .sources
                 .iter()
@@ -222,14 +272,102 @@ impl MixRender {
             cycles: AtomicU64::new(0),
         }
     }
+
+    /// The gain of `source` into `monitor` right now, or `None` when
+    /// either is off or the product is silent.
+    fn route_gain(&self, source: usize, monitor: usize) -> Option<f32> {
+        let on = |v: &[AtomicBool], i: usize| v.get(i).is_some_and(|b| b.load(Ordering::Relaxed));
+        let gain = |v: &[AtomicU32], i: usize| {
+            v.get(i)
+                .map_or(0.0, |g| f32::from_bits(g.load(Ordering::Relaxed)))
+        };
+        if !(on(&self.source_on, source) && on(&self.monitor_on, monitor)) {
+            return None;
+        }
+        let g = gain(&self.source_gain, source) * gain(&self.monitor_gain, monitor);
+        (g > 0.0).then_some(g)
+    }
+
+    /// One processed source's cycle: its channels (and reference) to the
+    /// worker, the processed voice from it into the monitors. Every
+    /// cycle, even while the source is off, so echo cancellation stays
+    /// converged.
+    fn render_voice(&self, v: &VoiceRender, input: &Buffers<'_>, output: &mut BuffersMut<'_>) {
+        let Ok(mut io) = v.io.try_lock() else {
+            return;
+        };
+        let frames = frames_of(input, &v.capture);
+        if frames == 0 {
+            return;
+        }
+        let voice = io.cycle(frames, |cap, refr| {
+            downmix(input, &v.capture, cap);
+            if let Some(r) = refr {
+                downmix(input, &v.reference, r);
+            }
+        });
+        for route in &*v.routes {
+            let Some(gain) = self.route_gain(v.source, route.monitor) else {
+                continue;
+            };
+            if let Some(mut dst) = output.get_mut(route.dst.buffer) {
+                mix_into(&mut dst, route.dst, voice.iter().copied(), gain);
+            }
+        }
+    }
 }
 
-fn peak_of(samples: &[f32], slot: Slot) -> f32 {
+/// One channel of an interleaved buffer.
+fn channel(samples: &[f32], slot: Slot) -> impl Iterator<Item = f32> + '_ {
     samples
         .iter()
         .skip(slot.channel)
         .step_by(slot.stride.max(1))
-        .fold(0.0_f32, |m, s| m.max(s.abs()))
+        .copied()
+}
+
+fn peak_of(samples: &[f32], slot: Slot) -> f32 {
+    channel(samples, slot).fold(0.0_f32, |m, s| m.max(s.abs()))
+}
+
+/// `slot of dst += samples × gain`, frame by frame.
+fn mix_into(dst: &mut BufferMut<'_>, slot: Slot, samples: impl Iterator<Item = f32>, gain: f32) {
+    for (frame, s) in dst
+        .samples
+        .chunks_exact_mut(slot.stride.max(1))
+        .zip(samples)
+    {
+        if let Some(d) = frame.get_mut(slot.channel) {
+            *d = s.mul_add(gain, *d);
+        }
+    }
+}
+
+/// Frames this cycle carries for `slots` (the shortest of their buffers).
+fn frames_of(input: &Buffers<'_>, slots: &[Slot]) -> usize {
+    slots
+        .iter()
+        .filter_map(|s| {
+            let b = input.get(s.buffer)?;
+            b.samples.len().checked_div(s.stride.max(1))
+        })
+        .min()
+        .unwrap_or(0)
+}
+
+/// The average of `slots` of `input` into `out` (silence past the end of
+/// a buffer, or for no slots at all).
+fn downmix(input: &Buffers<'_>, slots: &[Slot], out: &mut [f32]) {
+    out.fill(0.0);
+    let scale = u16::try_from(slots.len()).map_or(0.0, |n| 1.0 / f32::from(n.max(1)));
+    for slot in slots {
+        let Some(buffer) = input.get(slot.buffer) else {
+            continue;
+        };
+        for (o, s) in out.iter_mut().zip(channel(buffer.samples, *slot)) {
+            *o = s.mul_add(scale, *o);
+        }
+    }
 }
 
 impl Render for MixRender {
@@ -257,46 +395,19 @@ impl Render for MixRender {
             }
         }
         for route in &*self.routes {
-            let on = self
-                .source_on
-                .get(route.source)
-                .is_some_and(|b| b.load(Ordering::Relaxed))
-                && self
-                    .monitor_on
-                    .get(route.monitor)
-                    .is_some_and(|b| b.load(Ordering::Relaxed));
-            if !on {
+            let Some(gain) = self.route_gain(route.source, route.monitor) else {
                 continue;
-            }
-            let gain = self
-                .source_gain
-                .get(route.source)
-                .map_or(0.0, |g| f32::from_bits(g.load(Ordering::Relaxed)))
-                * self
-                    .monitor_gain
-                    .get(route.monitor)
-                    .map_or(0.0, |g| f32::from_bits(g.load(Ordering::Relaxed)));
-            if gain <= 0.0 {
-                continue;
-            }
-            let (Some(src), Some(dst)) = (
+            };
+            let (Some(src), Some(mut dst)) = (
                 input.get(route.src.buffer),
                 output.get_mut(route.dst.buffer),
             ) else {
                 continue;
             };
-            for (frame_in, frame_out) in src
-                .samples
-                .chunks_exact(route.src.stride.max(1))
-                .zip(dst.samples.chunks_exact_mut(route.dst.stride.max(1)))
-            {
-                if let (Some(s), Some(d)) = (
-                    frame_in.get(route.src.channel),
-                    frame_out.get_mut(route.dst.channel),
-                ) {
-                    *d += *s * gain;
-                }
-            }
+            mix_into(&mut dst, route.dst, channel(src.samples, route.src), gain);
+        }
+        for voice in &*self.voices {
+            self.render_voice(voice, input, output);
         }
         for (slots, peaks) in self.monitor_slots.iter().zip(&*self.monitor_peaks) {
             for (slot, peak) in slots.iter().zip(&**peaks) {
@@ -477,11 +588,30 @@ struct Plan {
     outs: Layout,
     /// Per source (spec order).
     sources: Vec<Group>,
+    /// Per source: its echo reference's tap buffers, if it has one.
+    references: Vec<Group>,
     /// Per monitor (spec order): `(first buffer, buffer count)`.
     monitors: Vec<Option<(usize, usize)>>,
 }
 
-fn plan_layout(devices: &[DeviceFacts], monitor_device: &[usize], planned: &[Planned]) -> Plan {
+/// The channels a tap group spans.
+fn tap_group(ins: &mut Layout, layout: &[u32]) -> (usize, usize, u32) {
+    (
+        ins.push(layout),
+        layout.len(),
+        layout.iter().fold(0_u32, |a, c| a.saturating_add(*c)),
+    )
+}
+
+/// The aggregate's input buffers in the order it lays them out: each
+/// subdevice's streams, then the taps in the order they were attached —
+/// the sources' taps (spec order), then the echo references' (spec order).
+fn plan_layout(
+    devices: &[DeviceFacts],
+    monitor_device: &[usize],
+    planned: &[Planned],
+    references: &[Option<Planned>],
+) -> Plan {
     let mut ins = Layout::default();
     let mut outs = Layout::default();
     let mut dev_in = Vec::with_capacity(devices.len());
@@ -495,17 +625,20 @@ fn plan_layout(devices: &[DeviceFacts], monitor_device: &[usize], planned: &[Pla
     let sources = planned
         .iter()
         .map(|p| match p {
-            Planned::Tap { layout, .. } => Some((
-                ins.push(layout),
-                layout.len(),
-                layout.iter().fold(0_u32, |a, c| a.saturating_add(*c)),
-            )),
+            Planned::Tap { layout, .. } => Some(tap_group(&mut ins, layout)),
             Planned::Input { device } => devices
                 .iter()
                 .position(|d| d.uid == device.uid)
                 .and_then(|i| dev_in.get(i))
                 .map(|(first, count)| (*first, *count, device.input_channels)),
             Planned::Inactive { .. } => None,
+        })
+        .collect();
+    let references = references
+        .iter()
+        .map(|r| match r {
+            Some(Planned::Tap { layout, .. }) => Some(tap_group(&mut ins, layout)),
+            _ => None,
         })
         .collect();
     let monitors = monitor_device
@@ -516,6 +649,7 @@ fn plan_layout(devices: &[DeviceFacts], monitor_device: &[usize], planned: &[Pla
         ins,
         outs,
         sources,
+        references,
         monitors,
     }
 }
@@ -524,40 +658,241 @@ fn to_index(c: u32) -> usize {
     usize::try_from(c).unwrap_or(usize::MAX)
 }
 
-/// Flatten `source → bus → monitor` into direct routes.
-fn flatten_routes(spec: &VirtualDeviceSpec, plan: &Plan) -> Vec<Route> {
+/// Where bus channel `bus` comes out: `(monitor index, output slot)` for
+/// every monitor channel it is mapped to.
+fn bus_destinations(spec: &VirtualDeviceSpec, plan: &Plan, bus: u32) -> Vec<(usize, Slot)> {
+    spec.monitors
+        .iter()
+        .zip(&plan.monitors)
+        .enumerate()
+        .filter_map(|(mi, (monitor, out))| out.map(|o| (mi, monitor, o)))
+        .flat_map(|(mi, monitor, (first, count))| {
+            monitor
+                .channel_map
+                .pairs()
+                .iter()
+                .filter(move |mp| mp.src == bus)
+                .filter_map(move |mp| plan.outs.slot(first, count, to_index(mp.dst)))
+                .map(move |dst| (mi, dst))
+        })
+        .collect()
+}
+
+/// Flatten `source → bus → monitor` into direct routes, for every source
+/// not `processed` (those are routed by their voice lane).
+fn flatten_routes(spec: &VirtualDeviceSpec, plan: &Plan, processed: &[bool]) -> Vec<Route> {
     let mut routes = Vec::new();
     for (si, (source, group)) in spec.sources.iter().zip(&plan.sources).enumerate() {
         let Some((first, count, _)) = group else {
             continue;
         };
+        if processed.get(si).copied().unwrap_or(false) {
+            continue;
+        }
         for sp in source.channel_map.pairs() {
             let Some(src) = plan.ins.slot(*first, *count, to_index(sp.src)) else {
                 continue;
             };
-            for (mi, (monitor, out)) in spec.monitors.iter().zip(&plan.monitors).enumerate() {
-                let Some((dfirst, dcount)) = out else {
-                    continue;
-                };
-                for mp in monitor
-                    .channel_map
-                    .pairs()
-                    .iter()
-                    .filter(|mp| mp.src == sp.dst)
-                {
-                    if let Some(dst) = plan.outs.slot(*dfirst, *dcount, to_index(mp.dst)) {
-                        routes.push(Route {
-                            src,
-                            dst,
-                            source: si,
-                            monitor: mi,
-                        });
-                    }
-                }
-            }
+            routes.extend(bus_destinations(spec, plan, sp.dst).into_iter().map(
+                |(monitor, dst)| Route {
+                    src,
+                    dst,
+                    source: si,
+                    monitor,
+                },
+            ));
         }
     }
     routes
+}
+
+/// The echo reference a processed source asks for, as a source to tap.
+fn reference_kind(source: &SourceSpec) -> Option<SourceKind> {
+    match source.processing.as_ref()?.echo.as_ref()? {
+        EchoReference::SystemAudio => Some(SourceKind::SystemAudio),
+        EchoReference::App { app } => Some(SourceKind::App { app: app.clone() }),
+    }
+}
+
+/// Plan the echo reference tap of every active processed source. A
+/// reference that can't be tapped leaves its source processed without
+/// echo cancellation rather than failing the mix.
+fn plan_references(
+    spec: &VirtualDeviceSpec,
+    planned: &[Planned],
+    name: &str,
+) -> Vec<Option<Planned>> {
+    spec.sources
+        .iter()
+        .zip(planned)
+        .map(|(source, p)| {
+            let kind = reference_kind(source).filter(|_| matches!(p, Planned::Input { .. }))?;
+            Some(
+                plan_source(&kind, Mute::Unmuted, name).unwrap_or_else(|e| Planned::Inactive {
+                    reason: e.to_string(),
+                }),
+            )
+        })
+        .collect()
+}
+
+/// The rate a device reports, as a whole standard rate (Hz).
+fn whole_rate(rate: Option<f64>) -> Option<u32> {
+    const RATES: [u32; 11] = [
+        8_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000,
+    ];
+    let rate = rate?;
+    RATES
+        .into_iter()
+        .find(|r| (f64::from(*r) - rate).abs() < 0.5)
+}
+
+/// Everything a running voice lane is made of.
+struct StartedVoice {
+    render: VoiceRender,
+    lane: VoiceLane,
+}
+
+/// The mix channels source `source`'s map feeds (each once) and the
+/// source channels it reads.
+fn voice_channels(source: &SourceSpec) -> (Vec<u32>, Vec<u32>) {
+    let mut bus: Vec<u32> = source.channel_map.pairs().iter().map(|p| p.dst).collect();
+    let mut src: Vec<u32> = source.channel_map.pairs().iter().map(|p| p.src).collect();
+    bus.sort_unstable();
+    bus.dedup();
+    src.sort_unstable();
+    src.dedup();
+    (bus, src)
+}
+
+/// What a running chain does, in words.
+fn chain_summary(chain: &VoiceChain, voice: &VoiceSpec) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if chain.cancels_echo() {
+        parts.push("echo-cancel");
+    }
+    // What runs, which may differ from what was asked (the notes say why).
+    match chain.denoise() {
+        Denoise::Off => {}
+        Denoise::WebRtc => parts.push("webrtc-ns"),
+        Denoise::DeepFilter => parts.push("deepfilter"),
+    }
+    if voice.auto_gain {
+        parts.push("auto-gain");
+    }
+    let mut summary = if parts.is_empty() {
+        "pass-through".to_owned()
+    } else {
+        parts.join(" + ")
+    };
+    for note in chain.notes() {
+        summary.push_str(" (");
+        summary.push_str(note);
+        summary.push(')');
+    }
+    summary
+}
+
+/// Start voice processing for source `si`, active on input group `group`.
+fn start_voice(
+    spec: &VirtualDeviceSpec,
+    plan: &Plan,
+    si: usize,
+    group: (usize, usize),
+    rate: Option<u32>,
+) -> Result<StartedVoice, String> {
+    let source = spec.sources.get(si).ok_or("no such source")?;
+    let voice = source.processing.as_ref().ok_or("not processed")?;
+    let rate = rate.ok_or("the mix's clock device reports no standard sample rate")?;
+    let (bus, src) = voice_channels(source);
+    let capture: Box<[Slot]> = src
+        .iter()
+        .filter_map(|c| plan.ins.slot(group.0, group.1, to_index(*c)))
+        .collect();
+    if capture.is_empty() {
+        return Err("its channel map reads no channel the device has".to_owned());
+    }
+    let reference: Box<[Slot]> = plan
+        .references
+        .get(si)
+        .copied()
+        .flatten()
+        .map(|(first, count, channels)| {
+            (0..channels)
+                .filter_map(|c| plan.ins.slot(first, count, to_index(c)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let routes: Box<[VoiceRoute]> = bus
+        .iter()
+        .flat_map(|b| bus_destinations(spec, plan, *b))
+        .map(|(monitor, dst)| VoiceRoute { dst, monitor })
+        .collect();
+    // A second of audio per ring: far more than the latency ever needs.
+    let ring = usize::try_from(rate).unwrap_or(48_000);
+    // DeepFilterNet's model is not `Send`: the chain is built on its worker.
+    let has_reference = !reference.is_empty();
+    let wanted = voice.clone();
+    let (lane, io, summary) = Lane::spawn_with(
+        move || {
+            let chain =
+                VoiceChain::build(&wanted, rate, has_reference).map_err(|e| e.to_string())?;
+            let summary = chain_summary(&chain, &wanted);
+            Ok((chain, summary))
+        },
+        has_reference,
+        ring,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(StartedVoice {
+        render: VoiceRender {
+            source: si,
+            capture,
+            reference,
+            routes,
+            io: Mutex::new(io),
+        },
+        lane: VoiceLane {
+            source: si,
+            rate,
+            summary,
+            lane,
+        },
+    })
+}
+
+/// The voice lanes of a mix, and per source what to say about its
+/// processing (`None` when not asked for).
+struct Voices {
+    started: Vec<StartedVoice>,
+    notes: Vec<Option<String>>,
+}
+
+/// Start every processed source's lane. A source whose processing can't
+/// start is mixed unprocessed, with the reason in its note.
+fn start_voices(spec: &VirtualDeviceSpec, plan: &Plan, rate: Option<u32>) -> Voices {
+    let mut started = Vec::new();
+    let notes = spec
+        .sources
+        .iter()
+        .zip(&plan.sources)
+        .enumerate()
+        .map(|(si, (source, group))| {
+            source.processing.as_ref()?;
+            let Some((first, count, _)) = group else {
+                return Some("waiting for the device".to_owned());
+            };
+            Some(match start_voice(spec, plan, si, (*first, *count), rate) {
+                Ok(v) => {
+                    let note = v.lane.summary.clone();
+                    started.push(v);
+                    note
+                }
+                Err(why) => format!("off, mixed unprocessed: {why}"),
+            })
+        })
+        .collect();
+    Voices { started, notes }
 }
 
 /// Source meters (every delivered channel) and the peak slot count.
@@ -600,13 +935,18 @@ fn monitor_slots(spec: &VirtualDeviceSpec, plan: &Plan) -> Vec<Vec<Slot>> {
         .collect()
 }
 
-fn source_states(spec: &VirtualDeviceSpec, planned: &[Planned]) -> Vec<MixSourceState> {
+fn source_states(
+    spec: &VirtualDeviceSpec,
+    planned: &[Planned],
+    processing: &[Option<String>],
+) -> Vec<MixSourceState> {
     spec.sources
         .iter()
         .zip(planned)
         .enumerate()
         .map(|(index, (s, p))| {
             let label = source_label(&s.kind);
+            let processing = processing.get(index).cloned().flatten();
             match p {
                 Planned::Tap {
                     layout, processes, ..
@@ -624,6 +964,7 @@ fn source_states(spec: &VirtualDeviceSpec, planned: &[Planned]) -> Vec<MixSource
                             name: p.name.clone(),
                         })
                         .collect(),
+                    processing,
                 },
                 Planned::Input { device } => MixSourceState {
                     index,
@@ -632,6 +973,7 @@ fn source_states(spec: &VirtualDeviceSpec, planned: &[Planned]) -> Vec<MixSource
                     active: true,
                     reason: None,
                     processes: Vec::new(),
+                    processing,
                 },
                 Planned::Inactive { reason } => MixSourceState {
                     index,
@@ -640,6 +982,7 @@ fn source_states(spec: &VirtualDeviceSpec, planned: &[Planned]) -> Vec<MixSource
                     active: false,
                     reason: Some(reason.clone()),
                     processes: Vec::new(),
+                    processing,
                 },
             }
         })
@@ -690,6 +1033,7 @@ impl Mix {
             .iter()
             .map(|s| plan_source(&s.kind, Mute::for_tap(s.mute), &tap_name))
             .collect::<Result<Vec<_>, _>>()?;
+        let references = plan_references(spec, &planned, &tap_name);
         for p in &planned {
             if let Planned::Input { device } = p
                 && !devices.iter().any(|d| d.uid == device.uid)
@@ -699,8 +1043,10 @@ impl Mix {
         }
 
         let sub_uids: Vec<&str> = devices.iter().map(|d| d.uid.as_str()).collect();
+        // Sources' taps, then the echo references' — `plan_layout`'s order.
         let tap_uids: Vec<&str> = planned
             .iter()
+            .chain(references.iter().flatten())
             .flat_map(|p| match p {
                 Planned::Tap { taps, .. } => taps.iter().map(ProcessTap::uid).collect(),
                 _ => Vec::new(),
@@ -714,7 +1060,7 @@ impl Mix {
         let aggregate =
             AggregateDevice::create_private_multi(&tap_name, &aggregate_uid, &sub_uids, &tap_uids)?;
 
-        let plan = plan_layout(&devices, &monitor_device, &planned);
+        let plan = plan_layout(&devices, &monitor_device, &planned, &references);
         let input_layout = hal::stream_layout(aggregate.id(), true);
         let output_layout = hal::stream_layout(aggregate.id(), false);
         let (seen_in, seen_out) = (input_layout.len(), output_layout.len());
@@ -727,13 +1073,21 @@ impl Mix {
                 "mix: aggregate buffer layout differs from the plan; routes may be off"
             );
         }
-        let routes = flatten_routes(spec, &plan);
+        let sample_rate = devices.first().and_then(|d| d.sample_rate);
+        let Voices { started, notes } = start_voices(spec, &plan, whole_rate(sample_rate));
+        let processed: Vec<bool> = (0..spec.sources.len())
+            .map(|si| started.iter().any(|v| v.lane.source == si))
+            .collect();
+        let (voice_renders, voices): (Vec<_>, Vec<_>) =
+            started.into_iter().map(|v| (v.render, v.lane)).unzip();
+        let routes = flatten_routes(spec, &plan, &processed);
         let (meters, peak_count) = source_meters(&plan);
         let monitor_slots = monitor_slots(spec, &plan);
 
         let render = Arc::new(MixRender::new(
             spec,
             routes,
+            voice_renders,
             meters,
             peak_count,
             monitor_slots,
@@ -743,10 +1097,10 @@ impl Mix {
 
         let info = MixInfo {
             name: spec.name.clone(),
-            sources: source_states(spec, &planned),
+            sources: source_states(spec, &planned, &notes),
             monitors: monitor_states(spec, &devices, &monitor_device),
             aggregate_uid,
-            sample_rate: devices.first().and_then(|d| d.sample_rate),
+            sample_rate,
             input_layout,
             planned_input_layout: plan.ins.buffers.clone(),
             output_layout,
@@ -754,6 +1108,7 @@ impl Mix {
         };
         let taps = planned
             .into_iter()
+            .chain(references.into_iter().flatten())
             .flat_map(|p| match p {
                 Planned::Tap { taps, .. } => taps,
                 _ => Vec::new(),
@@ -762,6 +1117,7 @@ impl Mix {
         Ok(Self {
             _io: io,
             render,
+            voices,
             _aggregate: aggregate,
             _taps: taps,
             info,
@@ -843,6 +1199,32 @@ impl Mix {
     #[must_use]
     pub fn cycles(&self) -> u64 {
         self.render.cycles.load(Ordering::Relaxed)
+    }
+
+    /// Voice processing per source (spec order), live: what runs, its
+    /// latency, CPU and dropouts — or why it is off. `None` for sources
+    /// without processing.
+    #[must_use]
+    pub fn processing(&self) -> Vec<Option<String>> {
+        self.info
+            .sources
+            .iter()
+            .map(|s| {
+                self.voices
+                    .iter()
+                    .find(|v| v.source == s.index)
+                    .map_or_else(
+                        || s.processing.clone(),
+                        |v| {
+                            Some(format!(
+                                "{} · {}",
+                                v.summary,
+                                voice::describe(&v.lane.report(v.rate))
+                            ))
+                        },
+                    )
+            })
+            .collect()
     }
 }
 

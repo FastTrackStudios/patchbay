@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 default = ["vox"]
-server = ["architect/host", "architect/local", "architect/server-axum", "dep:architect-telemetry", "dep:axum", "dep:dirs", "dep:eyre", "dep:facet-styx", "dep:futures-util", "dep:inferno-net", "dep:mdns-sd", "dep:parking_lot", "dep:serde_json", "dep:tokio", "dep:tracing", "dep:vox-core", "dep:vox-websocket"]
+server = ["architect/host", "architect/local", "architect/server-axum", "dep:architect-telemetry", "dep:axum", "dep:dirs", "dep:eyre", "dep:facet-styx", "dep:futures-util", "dep:inferno-net", "dep:mdns-sd", "dep:parking_lot", "dep:serde_json", "dep:tokio", "dep:tracing", "dep:vox-core", "dep:vox-websocket", "dep:rtrb", "dep:sonora", "dep:deep_filter", "dep:ndarray", "dep:tract-core", "dep:tract-hir", "dep:tract-onnx", "dep:tract-pulse"]
 # The Patchbay core as an Architect extension (`ext::Patchbay`): its
 # actions and its view, over this machine's one engine.
 extension = ["dep:architect-extensions", "server", "ui"]
@@ -38,6 +38,7 @@ inferno-net = { workspace = true, optional = true }
 mdns-sd = { workspace = true, optional = true }
 music-catalog = { workspace = true, optional = true }
 parking_lot = { workspace = true, optional = true }
+rtrb = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true, optional = true }
 thiserror = { workspace = true }
@@ -90,6 +91,16 @@ objc2-core-audio = { workspace = true, features = ["std", "AudioHardware", "objc
 objc2-core-audio-types = { workspace = true, features = ["std", "CoreAudioBaseTypes"] }
 objc2-core-foundation = { workspace = true, features = ["std", "CFString", "CFNumber", "CFArray", "CFDictionary", "CFData"] }
 objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSString", "NSUUID", "NSValue", "NSURL"] }
+# Voice processing of mix sources (patchbay::voice::VoiceChain); mixes run
+# on macOS only. The tract crates are only version pins for deep_filter
+# (see the workspace Cargo.toml).
+deep_filter = { workspace = true, optional = true }
+ndarray = { workspace = true, optional = true }
+sonora = { workspace = true, optional = true }
+tract-core = { workspace = true, optional = true }
+tract-hir = { workspace = true, optional = true }
+tract-onnx = { workspace = true, optional = true }
+tract-pulse = { workspace = true, optional = true }
 
 [[example]]
 name = "bulk_smoke"

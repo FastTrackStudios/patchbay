@@ -19,7 +19,7 @@ use std::collections::HashMap;
 
 use crate::proto::{
     HostDevice, HostTargets, MixConfig, MixMeters, MixOutputConfig, MixSourceConfig,
-    MixSourceStatus, MixView, default_map, source_kind,
+    MixSourceStatus, MixView, VoiceProcessing, default_map, source_kind,
 };
 use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
@@ -180,6 +180,21 @@ fn source_label(t: &HostTargets, s: &MixSourceConfig) -> String {
         source_kind::SYSTEM => "System audio".to_owned(),
         _ => device_name(t, &s.target),
     }
+}
+
+/// The voice chip's tooltip: what runs (live, when the mix is running),
+/// or what clicking would do.
+fn voice_title(s: &MixSourceConfig, status: Option<&MixSourceStatus>) -> String {
+    let Some(p) = &s.processing else {
+        return "Raw: the mic is mixed untouched. Click to process it first: cancel the \
+                echo of what this Mac plays (speakers can stay on), remove noise, level it."
+            .to_owned();
+    };
+    let live = status
+        .map(|st| st.processing.as_str())
+        .filter(|l| !l.is_empty())
+        .map_or_else(|| p.summary(), str::to_owned);
+    format!("Voice processing: {live}. Click to mix the mic untouched.")
 }
 
 fn kind_label(s: &MixSourceConfig) -> &'static str {
@@ -837,6 +852,25 @@ fn SourceStrip(
             });
         }
     };
+    // Voice processing also changes how the mix is built (a worker and an
+    // echo-reference tap), so it re-saves like `exclusive`.
+    let voice_on = s.processing.is_some();
+    let voice_title = voice_title(&s, status.as_ref());
+    let toggle_voice = {
+        let handle = handle.clone();
+        let mix = mix.clone();
+        move |_| {
+            edit(handle.clone(), &mix, |c| {
+                if let Some(x) = c.sources.get_mut(index) {
+                    x.processing = if voice_on {
+                        None
+                    } else {
+                        Some(VoiceProcessing::default())
+                    };
+                }
+            });
+        }
+    };
     let remove = {
         let mix = mix.clone();
         move |_| {
@@ -897,6 +931,14 @@ fn SourceStrip(
                     },
                     onclick: toggle_exclusive,
                     if exclusive { "exclusive" } else { "copy" }
+                }
+            }
+            if s.is_input() {
+                button {
+                    class: if voice_on { "chip voice on" } else { "chip voice" },
+                    title: "{voice_title}",
+                    onclick: toggle_voice,
+                    if voice_on { "voice" } else { "raw" }
                 }
             }
             button { class: "chip danger strip-remove", title: "remove this source", onclick: remove, "remove" }

@@ -208,6 +208,56 @@ pub struct SourceSpec {
     pub volume: f32,
     /// Disabled sources stay configured but pass nothing.
     pub enabled: bool,
+    /// Voice processing before the source is summed
+    /// ([`SourceKind::InputDevice`] only). `None` = untouched.
+    #[serde(default)]
+    pub processing: Option<VoiceSpec>,
+}
+
+/// What a processed source's echo is: the audio it is cancelled against.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EchoReference {
+    /// Everything the system plays except Patchbay itself (a global tap):
+    /// what reaches the speakers, without the mixes Patchbay writes.
+    SystemAudio,
+    /// Only one app's output.
+    App {
+        /// Which app.
+        app: AppSelector,
+    },
+}
+
+/// Which denoiser a processed source runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Denoise {
+    /// None.
+    Off,
+    /// WebRTC's noise suppressor (statistical; no added latency).
+    WebRtc,
+    /// `DeepFilterNet` 3 (neural; cleaner, ~30 ms of lookahead, 48 kHz).
+    #[default]
+    DeepFilter,
+}
+
+/// Voice processing of one source: echo cancellation → denoise → gain.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VoiceSpec {
+    /// Cancel this reference's audio from the source (`None` = no AEC).
+    pub echo: Option<EchoReference>,
+    /// Denoiser.
+    pub denoise: Denoise,
+    /// Adaptive digital gain (WebRTC AGC2).
+    pub auto_gain: bool,
+}
+
+impl VoiceSpec {
+    /// Whether any stage is on.
+    #[must_use]
+    pub const fn does_anything(&self) -> bool {
+        self.echo.is_some() || !matches!(self.denoise, Denoise::Off) || self.auto_gain
+    }
 }
 
 /// What a tapped app hears on its own device while patchbay taps it.
@@ -284,6 +334,12 @@ impl VirtualDeviceSpec {
                 .validate(None, Some(self.channels))
                 .map_err(|e| prefix(&what, e))?;
             Gain::validate(&what, source.volume)?;
+            if source.processing.is_some() && !matches!(source.kind, SourceKind::InputDevice { .. })
+            {
+                return Err(HostError::InvalidSpec(format!(
+                    "{what}: voice processing applies to input devices only"
+                )));
+            }
             if !kinds.insert(format!("{:?}", source.kind)) {
                 return Err(HostError::InvalidSpec(format!(
                     "{what}: duplicate source {:?}",
@@ -334,6 +390,7 @@ mod tests {
             channel_map: ChannelMap::identity(2),
             volume: 1.0,
             enabled: true,
+            processing: None,
         }
     }
 
@@ -351,6 +408,7 @@ mod tests {
                     channel_map: ChannelMap::offset(1, 2).unwrap(),
                     volume: 0.5,
                     enabled: true,
+                    processing: None,
                 },
             ],
             monitors: vec![MonitorSpec {
@@ -448,6 +506,7 @@ mod tests {
             channel_map: ChannelMap::identity(2),
             volume: 1.0,
             enabled: true,
+            processing: None,
         });
         assert!(s.needs_pass_thru());
     }
@@ -476,6 +535,64 @@ mod tests {
         assert_eq!(json["sources"][0]["channel_map"][1]["dst"], 1);
         let back: VirtualDeviceSpec = serde_json::from_value(json).unwrap();
         assert_eq!(back, spec());
+    }
+
+    fn voice() -> VoiceSpec {
+        VoiceSpec {
+            echo: Some(EchoReference::SystemAudio),
+            denoise: Denoise::DeepFilter,
+            auto_gain: true,
+        }
+    }
+
+    #[test]
+    fn processing_only_on_inputs() {
+        let mut s = spec();
+        if let Some(mic) = s.sources.get_mut(1) {
+            mic.processing = Some(voice());
+        }
+        assert!(s.validate().is_ok());
+        if let Some(app) = s.sources.get_mut(0) {
+            app.processing = Some(voice());
+        }
+        let err = s.validate().unwrap_err().to_string();
+        assert!(err.contains("input devices only"), "{err}");
+    }
+
+    #[test]
+    fn spec_without_processing_still_parses() {
+        // A spec serialized before `processing` existed.
+        let mut json = serde_json::to_value(&spec()).unwrap();
+        for src in json["sources"].as_array_mut().unwrap() {
+            src.as_object_mut().unwrap().remove("processing");
+        }
+        let back: VirtualDeviceSpec = serde_json::from_value(json).unwrap();
+        assert_eq!(back, spec());
+    }
+
+    #[test]
+    fn voice_spec_round_trips() {
+        let mut s = spec();
+        if let Some(mic) = s.sources.get_mut(1) {
+            mic.processing = Some(VoiceSpec {
+                echo: Some(EchoReference::App {
+                    app: AppSelector::BundleId("com.google.Chrome".to_owned()),
+                }),
+                ..voice()
+            });
+        }
+        let back: VirtualDeviceSpec =
+            serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        assert!(voice().does_anything());
+        assert!(
+            !VoiceSpec {
+                echo: None,
+                denoise: Denoise::Off,
+                auto_gain: false
+            }
+            .does_anything()
+        );
     }
 }
 

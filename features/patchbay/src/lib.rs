@@ -24,6 +24,8 @@ pub mod report;
 pub mod server;
 #[cfg(feature = "ui")]
 pub mod ui;
+#[cfg(feature = "server")]
+pub mod voice;
 
 /// Register a device family and its views once, from the family crate's
 /// `register()`, whichever of the family crate's own features are on:

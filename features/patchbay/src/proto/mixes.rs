@@ -70,6 +70,108 @@ pub struct MixSourceConfig {
     #[serde(default)]
     #[facet(default)]
     pub exclusive: bool,
+    /// `input` only: clean a microphone up before it is summed (echo
+    /// cancellation against what the Mac plays, denoise, auto gain).
+    /// Unset = the source passes through untouched, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[facet(default, skip_serializing_if = Option::is_none)]
+    pub processing: Option<VoiceProcessing>,
+}
+
+/// Which denoiser a processed source runs (see [`VoiceProcessing`]).
+pub mod denoise_kind {
+    /// No denoising.
+    pub const OFF: &str = "off";
+    /// `DeepFilterNet` 3: the cleanest, ~30 ms more latency, 48 kHz mixes.
+    pub const DEEPFILTER: &str = "deepfilter";
+    /// WebRTC's noise suppressor: lighter, no added latency, any rate.
+    pub const WEBRTC: &str = "webrtc";
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn default_denoise() -> String {
+    denoise_kind::DEEPFILTER.to_owned()
+}
+
+/// Realtime voice processing of one `input` source, in this order:
+/// echo cancellation (WebRTC AEC3) → denoise → auto gain (WebRTC AGC2).
+///
+/// For a microphone in a room with speakers: what the Mac plays leaks
+/// back into the mic, and a call app with its own echo/noise filters
+/// turned off (so music passes cleanly) would send it on. The voice is
+/// processed as mono — the average of the source channels its map uses —
+/// and the result feeds every mix channel the map sends those channels to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Facet)]
+pub struct VoiceProcessing {
+    /// Cancel what the Mac plays from the mic signal.
+    #[serde(default = "yes")]
+    #[facet(default = yes())]
+    pub echo_cancel: bool,
+    /// What the echo is: empty = everything the system plays except
+    /// Patchbay itself; or an app's bundle id (only its audio).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[facet(default, skip_serializing_if = String::is_empty)]
+    pub echo_reference: String,
+    /// `deepfilter`, `webrtc` or `off` (see [`denoise_kind`]).
+    #[serde(default = "default_denoise")]
+    #[facet(default = default_denoise())]
+    pub denoise: String,
+    /// Bring the voice to a steady level.
+    #[serde(default = "yes")]
+    #[facet(default = yes())]
+    pub auto_gain: bool,
+}
+
+impl Default for VoiceProcessing {
+    /// The `voice` preset: echo cancellation against the system,
+    /// `DeepFilterNet`, auto gain.
+    fn default() -> Self {
+        Self {
+            echo_cancel: true,
+            echo_reference: String::new(),
+            denoise: default_denoise(),
+            auto_gain: true,
+        }
+    }
+}
+
+impl VoiceProcessing {
+    /// The `voice-light` preset: as [`Default`], with WebRTC's lighter
+    /// denoiser (no added latency, any sample rate).
+    #[must_use]
+    pub fn light() -> Self {
+        Self {
+            denoise: denoise_kind::WEBRTC.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// Short human summary: `echo-cancel + deepfilter + auto-gain`.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.echo_cancel {
+            parts.push(if self.echo_reference.is_empty() {
+                "echo-cancel".to_owned()
+            } else {
+                format!("echo-cancel ({})", self.echo_reference)
+            });
+        }
+        if self.denoise != denoise_kind::OFF && !self.denoise.is_empty() {
+            parts.push(self.denoise.clone());
+        }
+        if self.auto_gain {
+            parts.push("auto-gain".to_owned());
+        }
+        if parts.is_empty() {
+            "nothing".to_owned()
+        } else {
+            parts.join(" + ")
+        }
+    }
 }
 
 impl MixSourceConfig {
@@ -85,6 +187,7 @@ impl MixSourceConfig {
             gain_db: 0.0,
             muted: false,
             exclusive: false,
+            processing: None,
         }
     }
 
@@ -119,6 +222,13 @@ impl MixSourceConfig {
     #[must_use]
     pub fn is_app(&self) -> bool {
         self.kind == source_kind::APP
+    }
+
+    /// Whether this is an input device — the only kind `processing`
+    /// applies to.
+    #[must_use]
+    pub fn is_input(&self) -> bool {
+        self.kind == source_kind::INPUT
     }
 }
 
@@ -196,6 +306,12 @@ pub struct MixSourceStatus {
     pub reason: String,
     /// Channels the source delivers.
     pub channels: u32,
+    /// Voice processing as it runs (`echo-cancel + deepfilter + auto-gain
+    /// · 53 ms · 2.1% CPU`), or why it could not; empty when the source
+    /// isn't processed.
+    #[serde(default)]
+    #[facet(default)]
+    pub processing: String,
 }
 
 /// Live state of one output.
@@ -389,4 +505,61 @@ pub struct AggregateView {
     pub name: String,
     pub input_channels: u32,
     pub output_channels: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sources_saved_before_processing_load_unprocessed() {
+        let old = r#"{"kind":"input","target":"Insta360_UID","map":"0:0,0:1","gain_db":0.0,"muted":false,"exclusive":false}"#;
+        let s: MixSourceConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(s.processing, None);
+        assert_eq!(
+            s,
+            MixSourceConfig {
+                map: "0:0,0:1".into(),
+                ..MixSourceConfig::input("Insta360_UID")
+            }
+        );
+        // And an unprocessed source writes no `processing` key.
+        assert!(!serde_json::to_string(&s).unwrap().contains("processing"));
+    }
+
+    #[test]
+    fn processing_round_trips_and_defaults_to_the_voice_preset() {
+        let s = MixSourceConfig {
+            processing: Some(VoiceProcessing::default()),
+            ..MixSourceConfig::input("Insta360_UID")
+        };
+        let back: MixSourceConfig =
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        let partial: VoiceProcessing = serde_json::from_str("{}").unwrap();
+        assert_eq!(partial, VoiceProcessing::default());
+        assert!(partial.echo_cancel && partial.auto_gain);
+        assert_eq!(partial.denoise, denoise_kind::DEEPFILTER);
+    }
+
+    #[test]
+    fn summaries() {
+        assert_eq!(
+            VoiceProcessing::default().summary(),
+            "echo-cancel + deepfilter + auto-gain"
+        );
+        let p = VoiceProcessing {
+            echo_reference: "com.google.Chrome".into(),
+            denoise: denoise_kind::OFF.into(),
+            auto_gain: false,
+            ..VoiceProcessing::default()
+        };
+        assert_eq!(p.summary(), "echo-cancel (com.google.Chrome)");
+        let none = VoiceProcessing {
+            echo_cancel: false,
+            ..p
+        };
+        assert_eq!(none.summary(), "nothing");
+        assert_eq!(VoiceProcessing::light().denoise, denoise_kind::WEBRTC);
+    }
 }

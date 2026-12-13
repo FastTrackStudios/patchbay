@@ -74,6 +74,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     channel_map: map(m)?,
                     volume: 1.0,
                     enabled: true,
+                    processing: None,
                 });
             }
             "--monitor" => {
