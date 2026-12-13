@@ -32,7 +32,7 @@ use crate::host::{
     AppInfo, Denoise, EchoReference, Gain, HostError, SourceKind, SourceSpec, VirtualDeviceSpec,
     VoiceSpec,
 };
-use crate::voice::{self, IoSide, Lane, VoiceChain};
+use crate::voice::{self, IoSide, Lane, StageTimes, VoiceChain};
 use serde::Serialize;
 
 use crate::coreaudio::ffi::hal::{self, DeviceFacts, ProcessFacts};
@@ -93,6 +93,9 @@ pub struct MixInfo {
     /// The aggregate's output buffers (channels per buffer), and as planned.
     pub output_layout: Vec<u32>,
     pub planned_output_layout: Vec<usize>,
+    /// What each input buffer is and whether the HAL's layout matched
+    /// the plan, in words (diagnostics).
+    pub layout: String,
 }
 
 /// A running mix; torn down on drop (IO stopped, aggregate destroyed,
@@ -128,18 +131,33 @@ struct Slot {
 #[derive(Debug, Clone, Default)]
 struct Layout {
     buffers: Vec<usize>,
+    /// What each buffer is (`Voice`, `tap: echo reference`), for diagnostics.
+    labels: Vec<String>,
 }
 
 impl Layout {
-    /// Append `channels_per_buffer`, returning the first buffer index.
-    fn push(&mut self, channels_per_buffer: &[u32]) -> usize {
+    /// Append `channels_per_buffer` of `label`, returning the first buffer
+    /// index.
+    fn push(&mut self, channels_per_buffer: &[u32], label: &str) -> usize {
         let first = self.buffers.len();
         self.buffers.extend(
             channels_per_buffer
                 .iter()
                 .map(|c| usize::try_from(*c).unwrap_or(0)),
         );
+        self.labels
+            .extend(channels_per_buffer.iter().map(|_| label.to_owned()));
         first
+    }
+
+    /// `Voice[2] · Insta360[1] · tap: echo reference[2]`.
+    fn describe(&self) -> String {
+        self.labels
+            .iter()
+            .zip(&self.buffers)
+            .map(|(l, c)| format!("{l}[{c}]"))
+            .collect::<Vec<_>>()
+            .join(" · ")
     }
 
     /// Channel `channel` of the group whose buffers start at `first` and
@@ -201,11 +219,13 @@ struct VoiceLane {
     rate: u32,
     /// What runs: `echo-cancel + deepfilter + auto-gain` and any notes.
     summary: String,
+    /// Where the worker's time goes, per stage.
+    times: Arc<StageTimes>,
     lane: Lane,
 }
 
 /// A source's input buffers, for metering.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct SourceMeter {
     slots: Vec<Slot>,
     /// Offset of its first channel in `MixRender::source_peaks`.
@@ -227,6 +247,9 @@ struct MixRender {
     /// Output slots per monitor channel, for post-mix metering.
     monitor_slots: Box<[Vec<Slot>]>,
     monitor_peaks: Box<[Box<[AtomicU32]>]>,
+    /// Running peak of every aggregate input buffer (all its channels),
+    /// `f32` bits — diagnostics: which buffer carries what.
+    input_peaks: Box<[AtomicU32]>,
     cycles: AtomicU64,
 }
 
@@ -238,8 +261,10 @@ impl MixRender {
         meters: Vec<SourceMeter>,
         peak_count: usize,
         monitor_slots: Vec<Vec<Slot>>,
+        input_buffers: usize,
     ) -> Self {
         Self {
+            input_peaks: (0..input_buffers).map(|_| AtomicU32::new(0)).collect(),
             routes: routes.into_boxed_slice(),
             voices: voices.into_boxed_slice(),
             source_gain: spec
@@ -378,6 +403,12 @@ impl Render for MixRender {
         for index in 0..output.len() {
             if let Some(buffer) = output.get_mut(index) {
                 buffer.samples.fill(0.0);
+            }
+        }
+        for (index, peak) in self.input_peaks.iter().enumerate() {
+            if let Some(buffer) = input.get(index) {
+                let p = buffer.samples.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+                peak.fetch_max(p.to_bits(), Ordering::Relaxed);
             }
         }
         for meter in &*self.meters {
@@ -594,51 +625,119 @@ struct Plan {
     monitors: Vec<Option<(usize, usize)>>,
 }
 
-/// The channels a tap group spans.
-fn tap_group(ins: &mut Layout, layout: &[u32]) -> (usize, usize, u32) {
+/// One device's streams: per-buffer channel counts on each side.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DeviceStreams {
+    name: String,
+    input: Vec<u32>,
+    output: Vec<u32>,
+}
+
+/// What the planner needs to know of a source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Shape {
+    /// Tap buffers (channels per buffer), and what to call them.
+    Tap {
+        layout: Vec<u32>,
+        label: String,
+    },
+    /// Input channels of subdevice `device` (an index into the devices).
+    Input {
+        device: usize,
+        channels: u32,
+    },
+    Inactive,
+}
+
+/// Where the aggregate puts its taps' input buffers relative to its
+/// subdevices'. The HAL documents "after"; what a running aggregate
+/// actually reports is checked against both ([`match_layout`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TapOrder {
+    AfterDevices,
+    BeforeDevices,
+}
+
+/// A tap group: `(first buffer, buffer count, channels)`.
+fn tap_group(ins: &mut Layout, layout: &[u32], label: &str) -> (usize, usize, u32) {
     (
-        ins.push(layout),
+        ins.push(layout, label),
         layout.len(),
         layout.iter().fold(0_u32, |a, c| a.saturating_add(*c)),
     )
 }
 
-/// The aggregate's input buffers in the order it lays them out: each
-/// subdevice's streams, then the taps in the order they were attached —
-/// the sources' taps (spec order), then the echo references' (spec order).
+/// Every tap's group, in attach order: the sources' taps (spec order),
+/// then the echo references' (spec order).
+fn push_taps(
+    ins: &mut Layout,
+    sources: &[Shape],
+    references: &[Option<(Vec<u32>, String)>],
+) -> (Vec<Group>, Vec<Group>) {
+    let source_taps = sources
+        .iter()
+        .map(|s| match s {
+            Shape::Tap { layout, label } => Some(tap_group(ins, layout, label)),
+            _ => None,
+        })
+        .collect();
+    let reference_taps = references
+        .iter()
+        .map(|r| {
+            r.as_ref()
+                .map(|(layout, label)| tap_group(ins, layout, label))
+        })
+        .collect();
+    (source_taps, reference_taps)
+}
+
+/// Per subdevice: `(first buffer, buffer count)`.
+type Spans = Vec<(usize, usize)>;
+
+/// Every subdevice's spans on the input and output side.
+fn push_devices(ins: &mut Layout, outs: &mut Layout, devices: &[DeviceStreams]) -> (Spans, Spans) {
+    devices
+        .iter()
+        .map(|d| {
+            (
+                (ins.push(&d.input, &d.name), d.input.len()),
+                (outs.push(&d.output, &d.name), d.output.len()),
+            )
+        })
+        .unzip()
+}
+
+/// The aggregate's buffers resolved per source and monitor, for taps
+/// laid out in `order` relative to the subdevices. Honest: everything
+/// about the devices comes in as stream shapes.
 fn plan_layout(
-    devices: &[DeviceFacts],
+    devices: &[DeviceStreams],
     monitor_device: &[usize],
-    planned: &[Planned],
-    references: &[Option<Planned>],
+    sources: &[Shape],
+    references: &[Option<(Vec<u32>, String)>],
+    order: TapOrder,
 ) -> Plan {
     let mut ins = Layout::default();
     let mut outs = Layout::default();
-    let mut dev_in = Vec::with_capacity(devices.len());
-    let mut dev_out = Vec::with_capacity(devices.len());
-    for d in devices {
-        let l_in = hal::stream_layout(d.object, true);
-        let l_out = hal::stream_layout(d.object, false);
-        dev_in.push((ins.push(&l_in), l_in.len()));
-        dev_out.push((outs.push(&l_out), l_out.len()));
-    }
-    let sources = planned
+    let ((source_taps, reference_taps), (dev_in, dev_out)) = match order {
+        TapOrder::AfterDevices => {
+            let d = push_devices(&mut ins, &mut outs, devices);
+            (push_taps(&mut ins, sources, references), d)
+        }
+        TapOrder::BeforeDevices => {
+            let t = push_taps(&mut ins, sources, references);
+            (t, push_devices(&mut ins, &mut outs, devices))
+        }
+    };
+    let sources = sources
         .iter()
-        .map(|p| match p {
-            Planned::Tap { layout, .. } => Some(tap_group(&mut ins, layout)),
-            Planned::Input { device } => devices
-                .iter()
-                .position(|d| d.uid == device.uid)
-                .and_then(|i| dev_in.get(i))
-                .map(|(first, count)| (*first, *count, device.input_channels)),
-            Planned::Inactive { .. } => None,
-        })
-        .collect();
-    let references = references
-        .iter()
-        .map(|r| match r {
-            Some(Planned::Tap { layout, .. }) => Some(tap_group(&mut ins, layout)),
-            _ => None,
+        .zip(source_taps)
+        .map(|(s, tap)| match s {
+            Shape::Tap { .. } => tap,
+            Shape::Input { device, channels } => dev_in
+                .get(*device)
+                .map(|(first, count)| (*first, *count, *channels)),
+            Shape::Inactive => None,
         })
         .collect();
     let monitors = monitor_device
@@ -649,8 +748,46 @@ fn plan_layout(
         ins,
         outs,
         sources,
-        references,
+        references: reference_taps,
         monitors,
+    }
+}
+
+/// The plan for the input layout a running aggregate reports, and the
+/// order that produced it (`None`: neither order matches — routes then
+/// follow the documented order, and nothing that needs exact buffers,
+/// like voice processing, should start).
+fn match_layout(build: impl Fn(TapOrder) -> Plan, hal_input: &[u32]) -> (Plan, Option<TapOrder>) {
+    let hal: Vec<usize> = hal_input
+        .iter()
+        .map(|c| usize::try_from(*c).unwrap_or(0))
+        .collect();
+    for order in [TapOrder::AfterDevices, TapOrder::BeforeDevices] {
+        let plan = build(order);
+        if plan.ins.buffers == hal {
+            return (plan, Some(order));
+        }
+    }
+    (build(TapOrder::AfterDevices), None)
+}
+
+/// A planned source as the planner sees it.
+fn shape_of(planned: &Planned, devices: &[DeviceFacts], label: &str) -> Shape {
+    match planned {
+        Planned::Tap { layout, .. } => Shape::Tap {
+            layout: layout.clone(),
+            label: format!("tap: {label}"),
+        },
+        Planned::Input { device } => {
+            devices
+                .iter()
+                .position(|d| d.uid == device.uid)
+                .map_or(Shape::Inactive, |i| Shape::Input {
+                    device: i,
+                    channels: device.input_channels,
+                })
+        }
+        Planned::Inactive { .. } => Shape::Inactive,
     }
 }
 
@@ -833,12 +970,13 @@ fn start_voice(
     // DeepFilterNet's model is not `Send`: the chain is built on its worker.
     let has_reference = !reference.is_empty();
     let wanted = voice.clone();
-    let (lane, io, summary) = Lane::spawn_with(
+    let (lane, io, (summary, times)) = Lane::spawn_with(
         move || {
             let chain =
                 VoiceChain::build(&wanted, rate, has_reference).map_err(|e| e.to_string())?;
             let summary = chain_summary(&chain, &wanted);
-            Ok((chain, summary))
+            let times = chain.stage_times();
+            Ok((chain, (summary, times)))
         },
         has_reference,
         ring,
@@ -856,6 +994,7 @@ fn start_voice(
             source: si,
             rate,
             summary,
+            times,
             lane,
         },
     })
@@ -866,6 +1005,35 @@ fn start_voice(
 struct Voices {
     started: Vec<StartedVoice>,
     notes: Vec<Option<String>>,
+}
+
+/// One line on the input side: what each buffer is, the HAL's layout,
+/// and which tap order matched it.
+fn layout_note(plan: &Plan, hal_input: &[u32], order: Option<TapOrder>) -> String {
+    let matched = match order {
+        Some(TapOrder::AfterDevices) => "matches (taps after devices)",
+        Some(TapOrder::BeforeDevices) => "matches (taps before devices)",
+        None => "MATCHES NO PLAN",
+    };
+    format!("in: {} — HAL {hal_input:?} {matched}", plan.ins.describe())
+}
+
+/// No voice lanes: the aggregate's input layout couldn't be trusted, so
+/// no processed source could be sure it reads its own channels.
+fn refuse_voices(spec: &VirtualDeviceSpec, layout: &str) -> Voices {
+    let notes = spec
+        .sources
+        .iter()
+        .map(|s| {
+            s.processing
+                .as_ref()
+                .map(|_| format!("off, mixed unprocessed: unexpected input layout ({layout})"))
+        })
+        .collect();
+    Voices {
+        started: Vec::new(),
+        notes,
+    }
 }
 
 /// Start every processed source's lane. A source whose processing can't
@@ -1009,6 +1177,95 @@ fn monitor_states(
         .collect()
 }
 
+/// The mix's private aggregate: every subdevice, then every tap — the
+/// sources' (spec order), then the echo references'. Returns it and its uid.
+fn create_aggregate(
+    name: &str,
+    devices: &[DeviceFacts],
+    planned: &[Planned],
+    references: &[Option<Planned>],
+) -> Result<(AggregateDevice, String), HostError> {
+    let sub_uids: Vec<&str> = devices.iter().map(|d| d.uid.as_str()).collect();
+    let tap_uids: Vec<&str> = planned
+        .iter()
+        .chain(references.iter().flatten())
+        .flat_map(|p| match p {
+            Planned::Tap { taps, .. } => taps.iter().map(ProcessTap::uid).collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    let uid = format!(
+        "patchbay.mix.{}.{}",
+        tap_uids.first().copied().unwrap_or("none"),
+        std::process::id()
+    );
+    let aggregate = AggregateDevice::create_private_multi(name, &uid, &sub_uids, &tap_uids)?;
+    Ok((aggregate, uid))
+}
+
+/// The aggregate's layout as planned and as the HAL reports it.
+struct Resolved {
+    plan: Plan,
+    /// The tap order that matched the HAL (`None`: none did).
+    order: Option<TapOrder>,
+    /// Diagnostics, in words.
+    layout: String,
+    input_layout: Vec<u32>,
+    output_layout: Vec<u32>,
+}
+
+/// Plan the running `aggregate`'s buffers from its parts, checked
+/// against what the HAL reports for it.
+fn resolve_layout(
+    spec: &VirtualDeviceSpec,
+    devices: &[DeviceFacts],
+    monitor_device: &[usize],
+    planned: &[Planned],
+    references: &[Option<Planned>],
+    aggregate: &AggregateDevice,
+) -> Resolved {
+    let streams: Vec<DeviceStreams> = devices
+        .iter()
+        .map(|d| DeviceStreams {
+            name: d.name.clone(),
+            input: hal::stream_layout(d.object, true),
+            output: hal::stream_layout(d.object, false),
+        })
+        .collect();
+    let shapes: Vec<Shape> = spec
+        .sources
+        .iter()
+        .zip(planned)
+        .map(|(s, p)| shape_of(p, devices, &source_label(&s.kind)))
+        .collect();
+    let reference_shapes: Vec<Option<(Vec<u32>, String)>> = references
+        .iter()
+        .map(|r| match r {
+            Some(Planned::Tap { layout, .. }) => {
+                Some((layout.clone(), "tap: echo reference".to_owned()))
+            }
+            _ => None,
+        })
+        .collect();
+    let input_layout = hal::stream_layout(aggregate.id(), true);
+    let output_layout = hal::stream_layout(aggregate.id(), false);
+    let (plan, order) = match_layout(
+        |o| plan_layout(&streams, monitor_device, &shapes, &reference_shapes, o),
+        &input_layout,
+    );
+    let layout = layout_note(&plan, &input_layout, order);
+    if order.is_none() || output_layout.len() != plan.outs.buffers.len() {
+        tracing::warn!(%layout, "mix: aggregate buffer layout differs from the plan");
+    }
+    Resolved {
+        plan,
+        order,
+        layout,
+        input_layout,
+        output_layout,
+    }
+}
+
 impl Mix {
     /// Build and start a mix. Blocking (tap creation may wait on a TCC
     /// prompt); run it off any UI thread.
@@ -1042,39 +1299,29 @@ impl Mix {
             }
         }
 
-        let sub_uids: Vec<&str> = devices.iter().map(|d| d.uid.as_str()).collect();
-        // Sources' taps, then the echo references' — `plan_layout`'s order.
-        let tap_uids: Vec<&str> = planned
-            .iter()
-            .chain(references.iter().flatten())
-            .flat_map(|p| match p {
-                Planned::Tap { taps, .. } => taps.iter().map(ProcessTap::uid).collect(),
-                _ => Vec::new(),
-            })
-            .collect();
-        let aggregate_uid = format!(
-            "patchbay.mix.{}.{}",
-            tap_uids.first().copied().unwrap_or("none"),
-            std::process::id()
-        );
-        let aggregate =
-            AggregateDevice::create_private_multi(&tap_name, &aggregate_uid, &sub_uids, &tap_uids)?;
+        let (aggregate, aggregate_uid) =
+            create_aggregate(&tap_name, &devices, &planned, &references)?;
 
-        let plan = plan_layout(&devices, &monitor_device, &planned, &references);
-        let input_layout = hal::stream_layout(aggregate.id(), true);
-        let output_layout = hal::stream_layout(aggregate.id(), false);
-        let (seen_in, seen_out) = (input_layout.len(), output_layout.len());
-        if seen_in != plan.ins.buffers.len() || seen_out != plan.outs.buffers.len() {
-            tracing::warn!(
-                expected_in = plan.ins.buffers.len(),
-                seen_in,
-                expected_out = plan.outs.buffers.len(),
-                seen_out,
-                "mix: aggregate buffer layout differs from the plan; routes may be off"
-            );
-        }
+        let Resolved {
+            plan,
+            order,
+            layout,
+            input_layout,
+            output_layout,
+        } = resolve_layout(
+            spec,
+            &devices,
+            &monitor_device,
+            &planned,
+            &references,
+            &aggregate,
+        );
         let sample_rate = devices.first().and_then(|d| d.sample_rate);
-        let Voices { started, notes } = start_voices(spec, &plan, whole_rate(sample_rate));
+        let Voices { started, notes } = if order.is_some() {
+            start_voices(spec, &plan, whole_rate(sample_rate))
+        } else {
+            refuse_voices(spec, &layout)
+        };
         let processed: Vec<bool> = (0..spec.sources.len())
             .map(|si| started.iter().any(|v| v.lane.source == si))
             .collect();
@@ -1091,6 +1338,7 @@ impl Mix {
             meters,
             peak_count,
             monitor_slots,
+            input_layout.len(),
         ));
         let mut io = IoProc::create(aggregate.id(), Arc::clone(&render))?;
         io.start()?;
@@ -1105,6 +1353,7 @@ impl Mix {
             planned_input_layout: plan.ins.buffers.clone(),
             output_layout,
             planned_output_layout: plan.outs.buffers,
+            layout,
         };
         let taps = planned
             .into_iter()
@@ -1181,6 +1430,17 @@ impl Mix {
             .collect()
     }
 
+    /// Per aggregate input buffer peaks (linear, every channel) since the
+    /// last call — which buffer carries what, for diagnosing a layout.
+    #[must_use]
+    pub fn take_input_peaks(&self) -> Vec<f32> {
+        self.render
+            .input_peaks
+            .iter()
+            .map(|p| f32::from_bits(p.swap(0, Ordering::Relaxed)))
+            .collect()
+    }
+
     /// Per-monitor, per-channel peaks (linear, post-mix) since last call.
     #[must_use]
     pub fn take_monitor_peaks(&self) -> Vec<Vec<f32>> {
@@ -1216,10 +1476,12 @@ impl Mix {
                     .map_or_else(
                         || s.processing.clone(),
                         |v| {
+                            let report = v.lane.report(v.rate);
                             Some(format!(
-                                "{} · {}",
+                                "{} · {} ({})",
                                 v.summary,
-                                voice::describe(&v.lane.report(v.rate))
+                                voice::describe(&report),
+                                v.times.describe(report.audio_s)
                             ))
                         },
                     )
@@ -1275,4 +1537,162 @@ pub fn audio_devices() -> Vec<MixDevice> {
             output_channels: d.output_channels,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The live `Voice` mix: the `Voice` virtual device (2 in, 2 out) is
+    /// the monitor and clock; the Insta360 (one 1-channel input stream)
+    /// is the mic; with processing on, a 2-channel global tap is the echo
+    /// reference.
+    fn voice_mix() -> (
+        Vec<DeviceStreams>,
+        Vec<Shape>,
+        Vec<Option<(Vec<u32>, String)>>,
+    ) {
+        let devices = vec![
+            DeviceStreams {
+                name: "Voice".to_owned(),
+                input: vec![2],
+                output: vec![2],
+            },
+            DeviceStreams {
+                name: "Insta360".to_owned(),
+                input: vec![1],
+                output: Vec::new(),
+            },
+        ];
+        let sources = vec![Shape::Input {
+            device: 1,
+            channels: 1,
+        }];
+        let references = vec![Some((vec![2], "tap: echo reference".to_owned()))];
+        (devices, sources, references)
+    }
+
+    fn plan(order: TapOrder) -> Plan {
+        let (devices, sources, references) = voice_mix();
+        plan_layout(&devices, &[0], &sources, &references, order)
+    }
+
+    fn slot(buffer: usize, channel: usize, stride: usize) -> Slot {
+        Slot {
+            buffer,
+            channel,
+            stride,
+        }
+    }
+
+    #[test]
+    fn taps_after_devices_put_the_mic_before_the_reference() {
+        let p = plan(TapOrder::AfterDevices);
+        assert_eq!(p.ins.buffers, vec![2, 1, 2]);
+        assert_eq!(p.sources, vec![Some((1, 1, 1))]);
+        assert_eq!(p.references, vec![Some((2, 1, 2))]);
+        assert_eq!(p.monitors, vec![Some((0, 1))]);
+        assert_eq!(p.ins.slot(1, 1, 0), Some(slot(1, 0, 1)));
+        // The meters read the mic where the voice lane captures it.
+        let (meters, peaks) = source_meters(&p);
+        assert_eq!(meters[0].slots, vec![slot(1, 0, 1)]);
+        assert_eq!(peaks, 1);
+        assert_eq!(
+            p.ins.describe(),
+            "Voice[2] · Insta360[1] · tap: echo reference[2]"
+        );
+    }
+
+    #[test]
+    fn taps_before_devices_move_every_device_buffer() {
+        let p = plan(TapOrder::BeforeDevices);
+        assert_eq!(p.ins.buffers, vec![2, 2, 1]);
+        assert_eq!(p.references, vec![Some((0, 1, 2))]);
+        assert_eq!(p.sources, vec![Some((2, 1, 1))]);
+        assert_eq!(p.ins.slot(2, 1, 0), Some(slot(2, 0, 1)));
+        // Outputs carry no taps: unchanged.
+        assert_eq!(p.monitors, vec![Some((0, 1))]);
+    }
+
+    #[test]
+    fn the_hal_layout_picks_the_tap_order() {
+        let build = |o| plan(o);
+        let (p, order) = match_layout(build, &[2, 1, 2]);
+        assert_eq!(order, Some(TapOrder::AfterDevices));
+        assert_eq!(p.sources, vec![Some((1, 1, 1))]);
+
+        let (p, order) = match_layout(build, &[2, 2, 1]);
+        assert_eq!(order, Some(TapOrder::BeforeDevices));
+        assert_eq!(
+            p.sources,
+            vec![Some((2, 1, 1))],
+            "the mic is the last buffer"
+        );
+
+        // Something else entirely: no order is trusted.
+        let (p, order) = match_layout(build, &[1, 2, 2, 2]);
+        assert_eq!(order, None);
+        assert_eq!(p.ins.buffers, vec![2, 1, 2]);
+        assert!(layout_note(&p, &[1, 2, 2, 2], order).contains("MATCHES NO PLAN"));
+    }
+
+    /// Same shapes either way (a 2-channel device and a 2-channel tap):
+    /// the documented order wins, as before this check existed.
+    #[test]
+    fn ambiguous_shapes_keep_the_documented_order() {
+        let devices = vec![DeviceStreams {
+            name: "Broadcast".to_owned(),
+            input: vec![2],
+            output: vec![2],
+        }];
+        let sources = vec![Shape::Tap {
+            layout: vec![2],
+            label: "tap: REAPER".to_owned(),
+        }];
+        let (p, order) = match_layout(
+            |o| plan_layout(&devices, &[0], &sources, &[None], o),
+            &[2, 2],
+        );
+        assert_eq!(order, Some(TapOrder::AfterDevices));
+        assert_eq!(p.sources, vec![Some((1, 1, 2))]);
+    }
+
+    #[test]
+    fn without_processing_there_is_no_reference_buffer() {
+        let (devices, sources, _) = voice_mix();
+        let p = plan_layout(&devices, &[0], &sources, &[None], TapOrder::AfterDevices);
+        assert_eq!(p.ins.buffers, vec![2, 1]);
+        assert_eq!(p.references, vec![None]);
+        let (p2, order) = match_layout(
+            |o| plan_layout(&devices, &[0], &sources, &[None], o),
+            &[2, 1],
+        );
+        assert_eq!(order, Some(TapOrder::AfterDevices));
+        assert_eq!(p2.sources, p.sources);
+    }
+
+    #[test]
+    fn a_mono_mic_mapped_to_both_sides_is_captured_once_and_sent_twice() {
+        let source = SourceSpec {
+            kind: SourceKind::InputDevice {
+                uid: "Insta360".to_owned(),
+            },
+            mute: crate::host::TapMute::Unmuted,
+            channel_map: crate::host::ChannelMap::parse("0:0,0:1").unwrap(),
+            volume: 1.0,
+            enabled: true,
+            processing: None,
+        };
+        let (bus, src) = voice_channels(&source);
+        assert_eq!(bus, vec![0, 1]);
+        assert_eq!(src, vec![0]);
+    }
+
+    #[test]
+    fn standard_rates_only() {
+        assert_eq!(whole_rate(Some(48_000.0)), Some(48_000));
+        assert_eq!(whole_rate(Some(44_100.000_1)), Some(44_100));
+        assert_eq!(whole_rate(Some(47_000.0)), None);
+        assert_eq!(whole_rate(None), None);
+    }
 }

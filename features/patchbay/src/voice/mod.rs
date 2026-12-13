@@ -19,7 +19,7 @@ pub use lane::{
 };
 
 #[cfg(target_os = "macos")]
-pub use chain::{ChainError, VoiceChain};
+pub use chain::{ChainError, StageTimes, VoiceChain};
 
 /// One line for a lane's status: `53 ms · 2.1% CPU`, plus any dropouts.
 #[must_use]
@@ -51,6 +51,7 @@ mod tests {
             underruns: 0,
             overruns: 0,
             failures: 0,
+            audio_s: 1.0,
         };
         assert_eq!(describe(&r), "53 ms · 2.1% CPU");
         r.underruns = 2;

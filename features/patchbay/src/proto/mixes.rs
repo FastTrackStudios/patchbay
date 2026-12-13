@@ -341,6 +341,11 @@ pub struct MixView {
     #[serde(default)]
     #[facet(default)]
     pub outputs: Vec<MixOutputStatus>,
+    /// Diagnostics (running mixes): what each of the mix's input buffers
+    /// is, and whether the device's actual layout matched the plan.
+    #[serde(default)]
+    #[facet(default)]
+    pub layout: String,
 }
 
 /// Peak levels since the previous call (linear 0..1+).
@@ -351,6 +356,11 @@ pub struct MixMeters {
     pub sources: Vec<Vec<f32>>,
     /// Per output, per mapped output channel (post-mix).
     pub outputs: Vec<Vec<f32>>,
+    /// Diagnostics: every raw input buffer of the mix's device, in the
+    /// order `MixView::layout` lists them (all channels, pre-everything).
+    #[serde(default)]
+    #[facet(default)]
+    pub inputs: Vec<f32>,
 }
 
 /// An application that can be a mix source.

@@ -23,6 +23,10 @@
 //! Denoising has to follow echo cancellation: AEC3 models the echo path
 //! as linear, and a denoiser in front of it would bend that path.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
 use df::tract::{DfParams, DfTract, RuntimeParams};
 use ndarray::Array2;
 use sonora::config::{
@@ -154,6 +158,46 @@ fn stages(spec: &VoiceSpec, rate: u32, has_reference: bool) -> Stages {
     }
 }
 
+/// Time spent in each stage so far (nanoseconds), shared with whoever
+/// reports on the chain.
+#[derive(Debug, Default)]
+pub struct StageTimes {
+    front: AtomicU64,
+    deepfilter: AtomicU64,
+    agc: AtomicU64,
+}
+
+impl StageTimes {
+    fn add(counter: &AtomicU64, since: Instant) {
+        let ns = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        counter.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Each stage's share of one core over `audio_s` seconds of audio:
+    /// `aec 0.5% · deepfilter 1.3% · agc 0.2%` (stages that ran).
+    #[must_use]
+    pub fn describe(&self, audio_s: f64) -> String {
+        if audio_s <= 0.0 {
+            return String::new();
+        }
+        [
+            ("aec/ns", &self.front),
+            ("deepfilter", &self.deepfilter),
+            ("agc", &self.agc),
+        ]
+        .into_iter()
+        .filter_map(|(name, c)| {
+            let ns = c.load(Ordering::Relaxed);
+            (ns > 0).then(|| {
+                let s = std::time::Duration::from_nanos(ns).as_secs_f64();
+                format!("{name} {:.1}%", s / audio_s * 100.0)
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+    }
+}
+
 /// A source's voice processing, ready for its worker.
 pub struct VoiceChain {
     frame: usize,
@@ -170,6 +214,7 @@ pub struct VoiceChain {
     a: Vec<f32>,
     b: Vec<f32>,
     notes: Vec<String>,
+    times: Arc<StageTimes>,
 }
 
 impl std::fmt::Debug for VoiceChain {
@@ -247,6 +292,7 @@ impl VoiceChain {
             a: vec![0.0; frame],
             b: vec![0.0; frame],
             notes: st.notes,
+            times: Arc::default(),
         })
     }
 
@@ -254,6 +300,12 @@ impl VoiceChain {
     #[must_use]
     pub const fn cancels_echo(&self) -> bool {
         self.echo
+    }
+
+    /// Where the time goes, per stage (live).
+    #[must_use]
+    pub fn stage_times(&self) -> Arc<StageTimes> {
+        Arc::clone(&self.times)
     }
 
     /// The denoiser that runs.
@@ -298,18 +350,24 @@ impl FrameProcessor for VoiceChain {
     ) -> Result<(), FrameFailed> {
         copy(&mut self.a, capture);
         if let Some(front) = self.front.as_mut() {
+            let t = Instant::now();
             if let Some(r) = reference.filter(|_| self.echo) {
                 front
                     .process_render_f32(&[r], &mut [self.render_out.as_mut_slice()])
                     .map_err(|_| FrameFailed)?;
             }
             Self::pass(front, &mut self.a, &mut self.b)?;
+            StageTimes::add(&self.times.front, t);
         }
         if let Some(df) = self.deepfilter.as_mut() {
+            let t = Instant::now();
             df.run(&mut self.a)?;
+            StageTimes::add(&self.times.deepfilter, t);
         }
         if let Some(agc) = self.agc.as_mut() {
+            let t = Instant::now();
             Self::pass(agc, &mut self.a, &mut self.b)?;
+            StageTimes::add(&self.times.agc, t);
         }
         copy(out, &self.a);
         Ok(())
@@ -355,6 +413,15 @@ mod tests {
         assert!(!s.echo);
         assert_eq!(s.denoise, Denoise::WebRtc);
         assert_eq!(s.notes.len(), 2);
+    }
+
+    #[test]
+    fn stage_times_describe_shares_of_a_core() {
+        let t = StageTimes::default();
+        assert_eq!(t.describe(0.0), "");
+        t.front.store(5_000_000, Ordering::Relaxed);
+        t.deepfilter.store(13_000_000, Ordering::Relaxed);
+        assert_eq!(t.describe(1.0), "aec/ns 0.5% · deepfilter 1.3%");
     }
 
     #[test]

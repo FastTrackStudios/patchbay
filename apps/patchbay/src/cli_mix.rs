@@ -433,6 +433,9 @@ fn print_mix(v: &MixView, targets: Option<&HostTargets>) {
             );
         }
     }
+    if !v.layout.is_empty() {
+        println!("  layout   {}", v.layout);
+    }
     for (i, o) in v.config.outputs.iter().enumerate() {
         let clock = v.outputs.get(i).is_some_and(|o| o.clock);
         println!(
@@ -500,6 +503,10 @@ fn print_meters(meters: &[MixMeters]) {
         for (i, o) in m.outputs.iter().enumerate() {
             let peak = o.iter().copied().fold(0.0_f32, f32::max);
             println!("  output {}  {}", i.saturating_add(1), meter_bar(peak));
+        }
+        // Raw device input buffers, in `mix show`'s layout order.
+        for (i, p) in m.inputs.iter().enumerate() {
+            println!("  in buf {i}  {}", meter_bar(*p));
         }
     }
 }

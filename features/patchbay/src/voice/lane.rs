@@ -104,6 +104,8 @@ pub struct LaneReport {
     pub underruns: u64,
     pub overruns: u64,
     pub failures: u64,
+    /// Seconds of audio processed so far.
+    pub audio_s: f64,
 }
 
 impl LaneStats {
@@ -145,6 +147,7 @@ impl LaneStats {
             underruns: self.underruns.load(Ordering::Relaxed),
             overruns: self.overruns.load(Ordering::Relaxed),
             failures: self.failures.load(Ordering::Relaxed),
+            audio_s,
         }
     }
 }

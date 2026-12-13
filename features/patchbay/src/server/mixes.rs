@@ -253,6 +253,11 @@ mod platform {
         crate::coreaudio::survey::survey()
     }
 
+    /// A running mix's input layout, in words (diagnostics).
+    pub(super) fn layout(r: &Running) -> String {
+        r.info().layout.clone()
+    }
+
     pub(super) use crate::coreaudio::MAX_APPS;
     pub(super) use crate::coreaudio::Probe as Meters;
 
@@ -309,9 +314,16 @@ mod platform {
         pub(super) fn take_monitor_peaks(&self) -> Vec<Vec<f32>> {
             match *self {}
         }
+        pub(super) fn take_input_peaks(&self) -> Vec<f32> {
+            match *self {}
+        }
     }
 
     pub(super) const SUPPORTED: bool = false;
+
+    pub(super) fn layout(r: &Running) -> String {
+        match *r {}
+    }
 
     pub(super) fn start(_: &MixConfig) -> Result<Running, String> {
         Err("mixes need macOS (on Linux the PipeWire graph is the router)".to_owned())
@@ -435,11 +447,13 @@ impl MixHub {
                 let running = slot.and_then(|s| s.running.as_ref());
                 let (sources, outputs) =
                     running.map_or_else(|| (Vec::new(), Vec::new()), platform::status);
+                let layout = running.map(platform::layout).unwrap_or_default();
                 MixView {
                     running: running.is_some(),
                     error: slot.map(|s| s.error.clone()).unwrap_or_default(),
                     sources,
                     outputs,
+                    layout,
                     config,
                 }
             })
@@ -546,6 +560,7 @@ impl MixHub {
                     name: name.clone(),
                     sources: r.take_source_peaks(),
                     outputs: r.take_monitor_peaks(),
+                    inputs: r.take_input_peaks(),
                 })
             })
             .collect()
