@@ -1587,11 +1587,6 @@ impl PatchbayService for PatchbayBackend {
         &self,
         device: String,
     ) -> Result<Vec<crate::proto::DevicePortNames>, PatchbayError> {
-        let name = if device.trim().is_empty() {
-            String::new()
-        } else {
-            self.inner.devices.device_name(&device)?
-        };
         let user: HashMap<String, String> = self
             .inner
             .presets
@@ -1599,10 +1594,44 @@ impl PatchbayService for PatchbayBackend {
             .into_iter()
             .map(|a| (a.target, a.alias))
             .collect();
-        Ok(self
-            .inner
-            .naming
-            .views(&name, &self.inner.store.read(), &user))
+        let store = self.inner.store.read();
+        let all = self.inner.naming.views("", &store, &user);
+        let query = device.trim();
+        if query.is_empty() {
+            return Ok(all);
+        }
+        // A device by any device addressing, else by its ALSA card or a
+        // node's label (`Galaxy 32`, `Apollo x16D`), spaces and case
+        // ignored.
+        let by_device = self.inner.devices.device_name(query).ok();
+        let norm = |s: &str| -> String {
+            s.chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|c| c.to_ascii_lowercase())
+                .collect()
+        };
+        let q = norm(query);
+        let label_of = |node: &str| {
+            store
+                .nodes
+                .values()
+                .find(|n| n.name == node)
+                .map(|n| norm(&n.label))
+                .unwrap_or_default()
+        };
+        let found: Vec<_> = all
+            .into_iter()
+            .filter(|v| {
+                by_device.as_deref() == Some(v.device.as_str())
+                    || norm(&v.device) == q
+                    || v.names.as_ref().is_some_and(|n| norm(&n.card) == q)
+                    || v.nodes.iter().any(|n| label_of(n) == q)
+            })
+            .collect();
+        if found.is_empty() {
+            return Err(PatchbayError::not_found("device with port names", &query));
+        }
+        Ok(found)
     }
 
     async fn refresh_port_names(&self, device: String, import: bool) -> Result<u32, PatchbayError> {

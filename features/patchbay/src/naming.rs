@@ -340,12 +340,19 @@ fn single(prefix: &str, spec: &ChannelSpec) -> DerivedChannel {
     }
 }
 
-/// The host-node channel of an ALSA pro-audio port: `capture_AUX5` →
-/// 5, `playback_AUX0` / `monitor_AUX0` → 0. `None` for any other name.
+/// The 0-based host-node channel of an ALSA node's port, in either
+/// naming the card's profile gives: a multichannel profile's positions
+/// (`capture_AUX5` → 5, `monitor_AUX0` → 0) or the `pro-audio` profile's
+/// 1-based numbers (`capture_6` → 5, `playback_1` → 0). The same card
+/// switches between them across a profile change or a hot-plug, so both
+/// are read. `None` for any other name (`capture_FL`).
 #[must_use]
 pub fn aux_channel(port_name: &str) -> Option<u32> {
     let (_, tail) = port_name.rsplit_once('_')?;
-    tail.strip_prefix("AUX")?.parse().ok()
+    if let Some(n) = tail.strip_prefix("AUX") {
+        return n.parse().ok();
+    }
+    tail.parse::<u32>().ok()?.checked_sub(1)
 }
 
 /// The ALSA card id in a node's `object.path` (`alsa:acp:Galaxy32:2:capture`
@@ -536,6 +543,11 @@ mod tests {
         assert_eq!(aux_channel("capture_AUX63"), Some(63));
         assert_eq!(aux_channel("monitor_AUX0"), Some(0));
         assert_eq!(aux_channel("capture_FL"), None);
+        // The pro-audio profile numbers ports from 1.
+        assert_eq!(aux_channel("capture_1"), Some(0));
+        assert_eq!(aux_channel("playback_64"), Some(63));
+        assert_eq!(aux_channel("monitor_3"), Some(2));
+        assert_eq!(aux_channel("capture_0"), None);
         assert_eq!(aux_channel("out1"), None);
         assert_eq!(
             card_of_object_path("alsa:acp:Galaxy32:2:capture"),

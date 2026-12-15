@@ -363,6 +363,41 @@ mod tests {
         }
     }
 
+    /// The same card after a profile change (`pro-audio`): new node names,
+    /// 1-based port numbers. The names follow the card.
+    #[test]
+    fn names_follow_the_card_into_a_pro_audio_profile() {
+        let naming = PortNaming::default();
+        naming.record(&config(), "g", Ok(galaxy_names("Evo DI 1")));
+        let mut src = node(5, "alsa_input.pci-0000_6f_00.0.pro-input-0");
+        src.alsa_card = "Galaxy32".into();
+        let mut sink = node(6, "alsa_output.pci-0000_6f_00.0.pro-output-0");
+        sink.alsa_card = "Galaxy32".into();
+        let store = store_with(
+            &[src, sink],
+            &[
+                port(50, 5, "capture_5", PortDirection::Output),
+                port(60, 6, "playback_3", PortDirection::Input),
+                port(61, 6, "monitor_3", PortDirection::Output),
+            ],
+            &[],
+        );
+        let aliases = naming.aliases(&store);
+        assert_eq!(
+            aliases
+                .get("alsa_input.pci-0000_6f_00.0.pro-input-0:capture_5")
+                .map(String::as_str),
+            Some("DAW In 5 · Evo DI 1")
+        );
+        assert_eq!(
+            aliases
+                .get("alsa_output.pci-0000_6f_00.0.pro-output-0:playback_3")
+                .map(String::as_str),
+            Some("DAW Out 3 · Click")
+        );
+        assert_eq!(aliases.len(), 3);
+    }
+
     #[test]
     fn a_new_derivation_replaces_the_names_and_an_identical_one_is_a_no_op() {
         let naming = PortNaming::default();
