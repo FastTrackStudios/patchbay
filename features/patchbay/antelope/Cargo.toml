@@ -61,3 +61,7 @@ required-features = ["server"]
 [[example]]
 name = "galaxy_write_test"
 required-features = ["server"]
+
+[[example]]
+name = "galaxy_dump"
+required-features = ["server"]
