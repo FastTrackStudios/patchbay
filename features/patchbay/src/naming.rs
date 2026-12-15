@@ -168,6 +168,17 @@ fn clean_base(base: &str) -> Option<String> {
 /// `a / b`.
 #[must_use]
 pub fn pair_name(left: &str, right: &str) -> String {
+    // Part by part when both have the same parts: `MIC/LINE/HIZ 1 ·
+    // Keys L` + `MIC/LINE/HIZ 2 · Keys R` → `MIC/LINE/HIZ 1–2 · Keys`.
+    let (lp, rp): (Vec<&str>, Vec<&str>) = (left.split(SEP).collect(), right.split(SEP).collect());
+    if lp.len() > 1 && lp.len() == rp.len() {
+        return lp
+            .iter()
+            .zip(&rp)
+            .map(|(l, r)| pair_name(l, r))
+            .collect::<Vec<_>>()
+            .join(SEP);
+    }
     if let (Some((a, Side::Left)), Some((b, Side::Right))) = (lr_split(left), lr_split(right))
         && a == b
     {
@@ -386,6 +397,10 @@ mod tests {
         assert_eq!(pair_name("AFX Out 7", "AFX Out 8"), "AFX Out 7–8");
         assert_eq!(pair_name("Evo DI 1", "Evo DI 2"), "Evo DI 1–2");
         assert_eq!(pair_name("Evo DI 1", "Evo DI 3"), "Evo DI 1 / Evo DI 3");
+        assert_eq!(
+            pair_name("MIC/LINE/HIZ 1 · Keys L", "MIC/LINE/HIZ 2 · Keys R"),
+            "MIC/LINE/HIZ 1–2 · Keys"
+        );
     }
 
     #[test]

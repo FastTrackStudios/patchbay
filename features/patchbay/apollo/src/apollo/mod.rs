@@ -2,6 +2,7 @@
 //! adapter.
 
 pub mod adapter;
+pub mod naming;
 pub mod params;
 pub mod routes;
 pub mod unit;

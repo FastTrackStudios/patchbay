@@ -50,6 +50,8 @@ pub const KIND: &str = "uaudio-apollo";
 #[cfg(feature = "server")]
 pub use apollo::adapter::{ApolloAdapter, ApolloOptions};
 #[cfg(feature = "server")]
+pub use apollo::naming::{ApolloNamer, IoMap, parse_io_map};
+#[cfg(feature = "server")]
 pub use apollo::params::{Codec, ParamDef, Params, build as build_params, confirms};
 #[cfg(feature = "server")]
 pub use apollo::routes::{
