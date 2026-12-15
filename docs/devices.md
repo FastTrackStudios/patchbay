@@ -8,6 +8,7 @@ control everything. It has two parts:
 crates/device              patchbay-device    generic model + DeviceAdapter trait (no vendor code)
 features/patchbay/antelope  patchbay-antelope  Antelope Galaxy32 via the Manager Server: a family and an extension of its own
 features/patchbay/yamaha-tf  patchbay-yamaha-tf  Yamaha TF over RCP (+ subnet discovery): a family and an extension of its own
+features/patchbay/apollo     patchbay-apollo     UA Apollo via the UA Mixer Engine (+ Bonjour): a family and an extension of its own
 crates/adapters/dante      patchbay-dante     the Dante network over inferno-net (mDNS + ARC)
 crates/adapters/<family>   patchbay-<family>  one crate per hardware family
 ```
@@ -162,6 +163,80 @@ binaries call it from `main`. Its tests drive an in-process fake TF1
   patchbay never sends `scpmode`; liveness comes from the read-only
   `devstatus runmode` ping.
 - Protocol research: `docs/patchbay/yamaha-tf-rcp.md`.
+
+## Universal Audio Apollo (`patchbay-apollo`)
+
+`ApolloAdapter` talks the **UA Mixer Engine** protocol: UA's own Mixer
+Engine on macOS/Windows (one engine, every unit, TCP 4710) and
+open-apollo's `ua_mixer_daemon` on Linux (one daemon per unit: 4710,
+4810, …). NUL-terminated text commands (`get <path>[?recursive=1]`, `set
+<path>/value <json>`, `subscribe`, `unsubscribe`), JSON `{"path","data"}`
+replies and pushes, no request ids (replies are matched by path, in
+order). Verified read-only against open-apollo (x16D, Twin X) and
+against a dump of UA's engine 11.8.1 (x16D + an offline x4 Gen 2), which
+the tests serve from an in-process fake (`tests/common/fake_engine.rs`).
+open-apollo's GPL-2.0-only `ua-engine` crate is not used; the client is
+written from the protocol.
+
+```
+protocol/   framing (NUL) · Command (text, JSON values) · Message (path/data/error, "multi") · tree (Node/Prop: type, value, values, min/max, readonly, enabled)
+client.rs   Client: reader task, per-path FIFO correlation, sequence-numbered pushes, fire-and-forget set
+discovery   Bonjour `_uamixer._tcp` + 127.0.0.1:4710+100n; probe = root + /devices + each /devices/<n> (read only)
+apollo/
+  unit.rs     identity: serial → DeviceHwID → config name; unit key for claims
+  params.rs   the tree → params (kind/range/choices from each property), encode/decode, read-back tolerance
+  routes.rs   /inputroutes + /outputroutes as a router
+  adapter.rs  ApolloAdapter: read, subscribe, read-back writes, pushes → events, re-read on reshape
+family.rs   ApolloFamily: endpoints, unit choice and claims
+```
+
+- **One entry per unit.** Defaults `apollo` and `apollo-2`. `serial` picks
+  a unit (serial, hardware id, device name or model); else an entry keeps
+  the unit it had (an open-apollo daemon can move port after a driver
+  reload); else it takes the first unit no other entry holds. Offline
+  units (`DeviceOnline` false) are not connected. Identity is
+  `uaudio:<model>:<serial>`; open-apollo reports no serial (`N/A`, hardware
+  id 1), so the entry's name stands in, as for the TF. With several units
+  on one engine the root `SerialNumber` is ambiguous and `DeviceHwID` is
+  used.
+- **Params**, 1-based: `input/<n>/{name,level,pan,mute,solo,stereo,io_type,active}`,
+  `input/<n>/preamp/{gain,48v,pad,low_cut,phase,hiz}`,
+  `input/<n>/send/<s>/{name,level,pan,mute}`, `aux/<n>/{name,level,mute,mono}`
+  (+ sends), `output/<n>/{name,io_type,active,source,mirror,mono,mute}`,
+  `monitor/{name,level,mute,dim,mono,source,dim_amount,alt}`,
+  `device/{name,model,online}`, `clock/{source,sample_rate,locked}`,
+  `delay_comp`, `engine/version`. Kinds, ranges and options come from the
+  property's own description; `readonly` or `enabled: false` (e.g. +48V
+  with a Hi-Z jack in) is read only. Levels are written in dB, never the
+  `…Tapered` 0..1 companions. `clock/source`, `clock/sample_rate` and
+  `delay_comp` are **disruptive**. The text `default` is refused (the
+  daemon reads it as "reset").
+- **Router: the I/O matrix**, on the engine's first unit only (on a
+  multi-unit engine it is the engine's). `DAW_IN` (one channel per
+  `/inputroutes` entry) takes sources `IN.<IOType>` (`IN.MicLineHiZ`,
+  `IN.Dante`, `IN.CtrlRoom`, …); destinations `OUT.<IOType>` take
+  `DAW_OUT` (playback) channels from `/outputroutes`. Routing a playback
+  channel to a destination first clears any other playback channel sent
+  there. CUE/HP/monitor sources and output mirrors are enum params
+  (`output/<n>/source`, `output/<n>/mirror`, `monitor/source`), not
+  crosspoints. On open-apollo the matrix is held by the daemon only; the
+  driver's channel layout does not change.
+- **Writes** are `set` (no reply) then `get …/value` until the engine holds
+  the value (levels within 0.5 dB: preamp gain is whole dB), up to 2 s;
+  otherwise `NotConfirmed`, with the held value in the event.
+- **Events** from `subscribe <property>/value` for every mapped property
+  and matrix entry (pushes are sequence-numbered so an old push never
+  overwrites a newer read-back). An `IOType`, `Stereo`, `HiZ` or `Active`
+  change, or `/ClockSourceListChanged`/`/SampleRateListChanged`, re-reads
+  everything and emits `SnapshotReplaced`. `DeviceOnline` false emits
+  `Offline`.
+- **Discovery** probes this machine's engine ports and Bonjour; under
+  `PATCHBAY_LAN=off` neither (the loopback daemons drive real hardware).
+
+```bash
+cargo run -p patchbay-apollo --features server --example apollo_read             # read-only; 127.0.0.1:4710 and :4810
+cargo run -p patchbay-apollo --features server --example apollo_dump -- --raw    # the engine's own tree, JSON
+```
 
 ## Dante (`patchbay-dante`)
 

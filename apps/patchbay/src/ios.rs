@@ -142,6 +142,7 @@ fn main() {
     // here; their families never run on a phone (`patchbay::family`'s gate,
     // and this build has only their `ui` side).
     patchbay_antelope::register();
+    patchbay_apollo::register();
     patchbay_yamaha_tf::register();
     #[cfg(target_os = "ios")]
     app_shell::ios_scene::register(app_shell::ios_scene::Opening::AsHeld);

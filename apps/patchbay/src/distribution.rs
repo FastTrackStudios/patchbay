@@ -39,6 +39,7 @@ pub fn bundle() -> Bundle {
     Bundle::new("patchbay", "Patchbay")
         .member(&patchbay::ext::Patchbay)
         .member(&patchbay_antelope::ext::Antelope)
+        .member(&patchbay_apollo::ext::Apollo)
         .member(&patchbay_yamaha_tf::ext::YamahaTf)
 }
 

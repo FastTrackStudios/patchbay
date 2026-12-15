@@ -77,7 +77,8 @@ extension per device family, packaged as its own distribution
   `family::register` (or `register_with_views`, with its views) before
   the engine starts (read once, at start). The Yamaha TF is the first:
   `features/patchbay/yamaha-tf` (`patchbay-yamaha-tf`), then Antelope
-  (`features/patchbay/antelope`, `patchbay-antelope`), each registered by
+  (`features/patchbay/antelope`, `patchbay-antelope`) and the UA Apollo
+  (`features/patchbay/apollo`, `patchbay-apollo`), each registered by
   its extension's `build` and by each `fts-patchbay` binary's `main`. A
   family's views draw with `ui::kit`. On iOS no family runs:
   `family::register` registers nothing and `family::assemble` (where the
