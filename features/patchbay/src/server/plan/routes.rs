@@ -125,9 +125,10 @@ pub(crate) fn resolve_endpoint(
                 continue;
             }
         }
+        // The alias OR the raw port name: a route written against the
+        // stable `capture_AUX4` keeps resolving after someone names it.
         let alias = aliases.get(&format!("{}:{}", node.name, p.name));
-        let cand = alias.map_or(p.name.as_str(), String::as_str);
-        if norm_name(cand) == want_port {
+        if norm_name(&p.name) == want_port || alias.is_some_and(|a| norm_name(a) == want_port) {
             best = Some(best.map_or(p.id, |b: u32| b.min(p.id)));
         }
     }

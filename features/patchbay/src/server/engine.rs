@@ -43,6 +43,15 @@ pub(crate) enum Command {
         description: String,
         channels: u32,
     },
+    /// Create an input bus: a `support.null-audio-sink` adapter of class
+    /// `Audio/Source/Virtual` (`input_AUXn` in, `capture_AUXn` out, same
+    /// cycle). It never drives the graph (`node.driver=false`), so it
+    /// always runs on whatever driver its links put it on.
+    CreateInputBus {
+        node_name: String,
+        description: String,
+        channels: u32,
+    },
     /// Destroy a node global — the service only sends this for nodes
     /// carrying the `patchbay.virtual` tag.
     DestroyNode {
@@ -336,6 +345,41 @@ mod linux {
                     );
                     if let Err(e) = res {
                         tracing::warn!(node_name, "virtual sink create failed: {e}");
+                    }
+                }
+                Command::CreateInputBus {
+                    node_name,
+                    description,
+                    channels,
+                } => {
+                    let already_live = store_cmd.read().nodes.values().any(|n| n.name == node_name);
+                    if already_live || !pending_cmd.borrow_mut().insert(node_name.clone()) {
+                        tracing::debug!(node_name, "input bus already exists; adopting");
+                        return;
+                    }
+                    let auxes: Vec<String> = (0..channels).map(|i| format!("AUX{i}")).collect();
+                    let position = format!("[ {} ]", auxes.join(" "));
+                    let res = core.create_object::<pipewire::node::Node>(
+                        "adapter",
+                        &properties! {
+                            "factory.name" => "support.null-audio-sink",
+                            "node.name" => node_name.as_str(),
+                            "node.description" => description.as_str(),
+                            "media.class" => "Audio/Source/Virtual",
+                            "audio.channels" => channels.to_string(),
+                            "audio.position" => position.as_str(),
+                            "monitor.channel-volumes" => "false",
+                            // Never a clock of its own: it joins the
+                            // driver its links put it on (the Galaxy).
+                            "node.driver" => "false",
+                            "priority.driver" => "0",
+                            "object.linger" => "1",
+                            "patchbay.virtual" => "1",
+                            "patchbay.input-bus" => "1",
+                        },
+                    );
+                    if let Err(e) = res {
+                        tracing::warn!(node_name, "input bus create failed: {e}");
                     }
                 }
                 Command::Terminate => mainloop_quit.quit(),

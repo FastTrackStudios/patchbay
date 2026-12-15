@@ -46,6 +46,7 @@ pub fn reset() {
     SERVICES.write().clear();
     LATENCY_RULES.write().clear();
     VIRTUAL_SINKS.write().clear();
+    INPUT_BUS_PAIRS.write().clear();
     VIEWS.write().clear();
     *CLOCK_DEFAULTS.write() = crate::proto::ClockDefaults::default();
     DANTE_DEVICES.write().clear();
@@ -82,6 +83,11 @@ pub static DANTE: GlobalSignal<DanteStatus> = Signal::global(DanteStatus::defaul
 pub static SERVICES: GlobalSignal<Vec<ServiceStatus>> = Signal::global(Vec::new);
 pub static LATENCY_RULES: GlobalSignal<Vec<crate::proto::LatencyRule>> = Signal::global(Vec::new);
 pub static VIRTUAL_SINKS: GlobalSignal<Vec<VirtualSink>> = Signal::global(Vec::new);
+/// Explicit stereo pairs of the input buses, by bus `node.name`:
+/// (left, right) as AUX channel numbers (slot - 1). The canvas draws
+/// each as one pair row.
+pub static INPUT_BUS_PAIRS: GlobalSignal<HashMap<String, Vec<(u64, u64)>>> =
+    Signal::global(HashMap::new);
 pub static VIEWS: GlobalSignal<Vec<crate::proto::CanvasView>> = Signal::global(Vec::new);
 pub static CLOCK_DEFAULTS: GlobalSignal<crate::proto::ClockDefaults> =
     Signal::global(crate::proto::ClockDefaults::default);
@@ -358,13 +364,28 @@ pub async fn refresh_meta(handle: &PatchbayHandle) {
 /// canvas views and the clock drop-in.
 pub async fn refresh_graph_meta(handle: &PatchbayHandle) {
     let c = &handle.0;
-    let (services, rules, sinks, views, defaults) = futures_util::join!(
+    let (services, rules, sinks, views, defaults, buses) = futures_util::join!(
         c.services(),
         c.latency_rules(),
         c.virtual_sinks(),
         c.views(),
         c.clock_defaults(),
+        c.input_buses(),
     );
+    if let Ok(buses) = buses {
+        *INPUT_BUS_PAIRS.write() = buses
+            .iter()
+            .map(|b| {
+                let pairs = b
+                    .pairs
+                    .iter()
+                    .filter(|p| p.left >= 1 && p.right >= 1)
+                    .map(|p| (u64::from(p.left - 1), u64::from(p.right - 1)))
+                    .collect();
+                (crate::proto::input_bus_node_name(&b.name), pairs)
+            })
+            .collect();
+    }
     if let Ok(services) = services {
         *SERVICES.write() = services;
     }

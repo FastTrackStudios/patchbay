@@ -11,10 +11,10 @@ use crate::proto::{
     AliasEntry, AppStream, ApplyReport, CanvasView, ClockDefaults, ClockInfo, ColorEntry,
     DanteDevice, DanteDeviceConfig, DanteStatus, DeviceChannel, DeviceCrosspoint, DeviceEventWire,
     DeviceParamValue, DeviceRestoreReport, DeviceSnapshotInfo, DeviceSummary, DeviceView,
-    GraphEvent, GraphSnapshot, HostTargets, IconEntry, LatencyRule, MeterLevel, MixConfig,
-    MixMeters, MixView, NamedRoute, ParamView, PatchbayError, PatchbayService, PermissionsStatus,
-    PresetLink, RoutingPreset, ServiceAction, ServiceStatus, VirtualSink,
-    patchbay_service_service_descriptor, serve_patchbay_service,
+    GraphEvent, GraphSnapshot, HostTargets, IconEntry, InputBus, LatencyRule, MeterLevel,
+    MixConfig, MixMeters, MixView, NamedRoute, ParamView, PatchbayError, PatchbayService,
+    PermissionsStatus, PresetLink, RouteEndpoint, RoutingPreset, ServiceAction, ServiceStatus,
+    VirtualSink, patchbay_service_service_descriptor, serve_patchbay_service,
 };
 use parking_lot::{Mutex, RwLock};
 
@@ -283,6 +283,25 @@ impl PatchbayBackend {
             .map_err(|e| PatchbayError::Internal(e.to_string()))
     }
 
+    /// Run an input-bus operation off the executor (config writes are
+    /// blocking file I/O).
+    async fn bus_op<T, F>(&self, f: F) -> Result<T, PatchbayError>
+    where
+        F: FnOnce(&crate::server::input_buses::Ctx<'_>) -> Result<T, PatchbayError>
+            + Send
+            + 'static,
+        T: Send + 'static,
+    {
+        self.blocking(move |this| {
+            f(&crate::server::input_buses::Ctx {
+                store: &this.inner.store,
+                presets: &this.inner.presets,
+                engine: &this.inner.engine,
+            })
+        })
+        .await?
+    }
+
     /// Rewrite the `WirePlumber` drop-in from `rules` (blocking I/O +
     /// a pw-metadata read for the graph rate → off the executor).
     async fn write_latency_dropin(&self, rules: Vec<LatencyRule>) -> Result<(), PatchbayError> {
@@ -371,7 +390,9 @@ fn apply_named_routes(
     presets: &PresetStore,
     engine: &EngineHandle,
 ) -> u32 {
-    let routes = presets.routes();
+    // Persisted routes plus one synthetic route per bound input-bus slot.
+    let mut routes = presets.routes();
+    routes.extend(plan::buses::routes(&presets.input_buses()));
     if routes.is_empty() {
         return 0;
     }
@@ -547,6 +568,11 @@ fn on_settled(
     }
 
     let sinks = ensure_virtual_sinks(store, presets, engine);
+    let buses = crate::server::input_buses::ensure(&crate::server::input_buses::Ctx {
+        store,
+        presets,
+        engine,
+    });
     let links = apply_named_routes(store, presets, engine);
 
     let mut aliases = 0_u32;
@@ -575,9 +601,10 @@ fn on_settled(
 
     // One line, only when the settle actually changed something. A
     // quiet settle rides the span alone.
-    if sinks > 0 || links > 0 || aliases > 0 {
+    if sinks > 0 || buses > 0 || links > 0 || aliases > 0 {
         tracing::info!(
             sinks_created = sinks,
+            input_buses_created = buses,
             links_created = links,
             aliases_written = aliases,
             "graph settled"
@@ -1037,6 +1064,90 @@ impl PatchbayService for PatchbayBackend {
                 .map_err(PatchbayError::EngineUnavailable)?;
         }
         Ok(())
+    }
+
+    async fn input_buses(&self) -> Result<Vec<InputBus>, PatchbayError> {
+        Ok(self.inner.presets.input_buses())
+    }
+
+    async fn add_input_bus(&self, bus: InputBus) -> Result<InputBus, PatchbayError> {
+        tel::set(tel::SINK_NAME, bus.name.clone());
+        tel::set(tel::SINK_CHANNELS, i64::from(bus.channels));
+        self.bus_op(move |ctx| crate::server::input_buses::add(ctx, bus))
+            .await
+    }
+
+    async fn remove_input_bus(&self, name: String) -> Result<(), PatchbayError> {
+        self.bus_op(move |ctx| crate::server::input_buses::remove(ctx, &name))
+            .await
+    }
+
+    async fn name_bus_slot(
+        &self,
+        bus: String,
+        slot: u32,
+        name: String,
+    ) -> Result<InputBus, PatchbayError> {
+        self.bus_op(move |ctx| crate::server::input_buses::name_slot(ctx, &bus, slot, &name))
+            .await
+    }
+
+    async fn bind_bus_slot(
+        &self,
+        bus: String,
+        slot: u32,
+        source: RouteEndpoint,
+    ) -> Result<InputBus, PatchbayError> {
+        self.bus_op(move |ctx| {
+            let out = crate::server::input_buses::bind_slot(ctx, &bus, slot, &source)?;
+            apply_named_routes(ctx.store, ctx.presets, ctx.engine);
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn set_bus_pair(
+        &self,
+        bus: String,
+        left: u32,
+        right: u32,
+    ) -> Result<InputBus, PatchbayError> {
+        self.bus_op(move |ctx| crate::server::input_buses::set_pair(ctx, &bus, left, right))
+            .await
+    }
+
+    async fn name_bus_pair(
+        &self,
+        bus: String,
+        left: u32,
+        name: String,
+    ) -> Result<InputBus, PatchbayError> {
+        self.bus_op(move |ctx| crate::server::input_buses::name_pair(ctx, &bus, left, &name))
+            .await
+    }
+
+    async fn bind_bus_pair(
+        &self,
+        bus: String,
+        left: u32,
+        sources: Vec<RouteEndpoint>,
+    ) -> Result<InputBus, PatchbayError> {
+        self.bus_op(move |ctx| {
+            let out = crate::server::input_buses::bind_pair(ctx, &bus, left, &sources)?;
+            apply_named_routes(ctx.store, ctx.presets, ctx.engine);
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn import_bus_chanmap(&self, bus: String, path: String) -> Result<u32, PatchbayError> {
+        self.bus_op(move |ctx| crate::server::input_buses::import_chanmap(ctx, &bus, &path))
+            .await
+    }
+
+    async fn export_bus_chanmap(&self, paths: Vec<String>) -> Result<Vec<String>, PatchbayError> {
+        self.bus_op(move |ctx| crate::server::input_buses::export_chanmap(ctx.presets, &paths))
+            .await
     }
 
     async fn views(&self) -> Result<Vec<CanvasView>, PatchbayError> {

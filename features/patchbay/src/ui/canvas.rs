@@ -74,6 +74,7 @@ pub fn GraphCanvas() -> Element {
     let handle = state::use_patchbay();
     let graph = GRAPH.read();
     let aliases = state::ALIASES.read();
+    let pairs = state::INPUT_BUS_PAIRS.read();
     let search = SEARCH.read();
     let expanded = EXPANDED_GROUPS.read();
     let collapsed_cols = *state::COLLAPSED_COLS.read();
@@ -82,6 +83,7 @@ pub fn GraphCanvas() -> Element {
         tab: *MEDIA_TAB.read(),
         hide_unconnected: *HIDE_UNCONNECTED.read(),
         aliases: &aliases,
+        pairs: &pairs,
         hide_monitors: *HIDE_MONITORS.read(),
         collapsed: collapsed_cols,
     };

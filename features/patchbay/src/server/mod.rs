@@ -19,6 +19,7 @@ pub(crate) mod devices;
 mod engine;
 mod enrich;
 mod icons;
+mod input_buses;
 mod latency;
 mod meters;
 mod mixes;
