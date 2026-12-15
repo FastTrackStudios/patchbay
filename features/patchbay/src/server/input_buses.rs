@@ -24,6 +24,9 @@ pub(crate) struct Ctx<'a> {
     pub store: &'a RwLock<GraphStore>,
     pub presets: &'a PresetStore,
     pub engine: &'a EngineHandle,
+    /// Device-derived port names, so routes re-applied after a bus edit
+    /// resolve the same aliases the settle pass does.
+    pub naming: &'a crate::server::devices::naming::PortNaming,
 }
 
 fn bad(msg: impl Into<String>) -> PatchbayError {

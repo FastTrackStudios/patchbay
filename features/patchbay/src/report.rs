@@ -89,7 +89,7 @@ pub fn add_dante_issues(
 ) {
     if !dante.installed {
         issues.push(issue(
-            "warning",
+            "info",
             "dante_not_installed",
             "dante.target",
             "the managed Dante stack is not installed on this host",
@@ -131,13 +131,16 @@ pub fn add_dante_issues(
             ));
         }
         for subscription in &device.subscriptions {
-            if subscription.status != 1 {
+            // ARC codes for a working subscription: 1 (what Inferno reports),
+            // 9 dynamic / 10 static (Audinate hardware: x16D, Galaxy, TF),
+            // 14 manual. Same set as inferno-net's `subscription_is_active`.
+            if !matches!(subscription.status, 1 | 9 | 10 | 14) {
                 issues.push(issue(
                     "error",
                     "dante_subscription_unhealthy",
                     format!("{}:rx{}", device.name, subscription.rx_channel),
                     format!(
-                        "subscription to {}@{} has ARC status {} (1 is healthy)",
+                        "subscription to {}@{} has ARC status {} (healthy: 1, 9 dynamic, 10 static, 14 manual)",
                         subscription.tx_channel, subscription.tx_device, subscription.status
                     ),
                     Some("compare with the saved snapshot, then run `patchbay dante repair --apply-config`"),
@@ -203,8 +206,13 @@ pub async fn collect_health(c: &PatchbayServiceClient) -> Result<HealthReport, S
             "pipewire.service" | "wireplumber.service" | "pipewire-pulse.service"
         );
         if !service.present {
+            // Optional units (Dante stack, a device daemon) belong to
+            // gear this host may not have: absence isn't a finding.
+            if !critical {
+                continue;
+            }
             issues.push(issue(
-                if critical { "error" } else { "warning" },
+                "error",
                 "managed_service_missing",
                 &service.unit,
                 format!("{} is not installed", service.label),

@@ -17,6 +17,20 @@ pub(crate) const MANAGED_UNITS: &[(&str, &str)] = &[
     ("statime-inferno.service", "PTP clock (statime)"),
     ("inferno-nodes.service", "Inferno nodes"),
     ("studio-routing-links.service", "Studio routing links"),
+    // Hardware control daemons the device families talk to. Optional:
+    // a host without the interface simply doesn't have the unit.
+    (
+        "antelope-manager-server.service",
+        "Antelope Manager Server (Galaxy32)",
+    ),
+    (
+        "ua-mixer-daemon.service",
+        "UA mixer daemon (/dev/ua_apollo0)",
+    ),
+    (
+        "ua-mixer-daemon@1.service",
+        "UA mixer daemon (/dev/ua_apollo1)",
+    ),
 ];
 
 /// One `systemctl show` for all managed units; missing units report
