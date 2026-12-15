@@ -182,7 +182,17 @@ use crate::proto::split_port_number as split_numeric;
 /// channel suffixes and human `… L` / `… R` / `… Left` / `… Right`
 /// aliases — always separated from the base by `_`, space, `-`, `.`
 /// or `/` so `Vocal`/`GTR` never false-match.
-fn lr_split(label: &str) -> Option<(&str, bool)> {
+fn lr_split(label: &str) -> Option<(String, bool)> {
+    // Trailing bracket tags ride along with the base: "Vox 1 L [DSP]"
+    // pairs with "Vox 1 R [DSP]" as "Vox 1 [DSP]".
+    let mut head = label.trim_end();
+    let mut tags = String::new();
+    while head.ends_with(']') {
+        let Some(i) = head.rfind(" [") else { break };
+        let (h, t) = head.split_at(i);
+        tags.insert_str(0, t);
+        head = h.trim_end();
+    }
     for (suffix, right) in [
         ("FL", false),
         ("FR", true),
@@ -193,13 +203,35 @@ fn lr_split(label: &str) -> Option<(&str, bool)> {
         ("L", false),
         ("R", true),
     ] {
-        if let Some(base) = label.strip_suffix(suffix) {
+        if let Some(base) = head.strip_suffix(suffix) {
             if base.ends_with(['_', ' ', '-', '.', '/']) {
-                return Some((base, right));
+                return Some((format!("{base}{tags}"), right));
             }
         }
     }
     None
+}
+
+/// Drop a leading channel number ("11 - OH L" → "OH L") whatever it
+/// is: bus slots carry their REAPER channel, not the port's index.
+fn strip_any_number_prefix(label: &str) -> &str {
+    let digits = label.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 {
+        return label;
+    }
+    let rest = label[digits..]
+        .trim_start_matches([' ', '-', '–', '.', ':', '·'])
+        .trim_start();
+    if rest.is_empty() { label } else { rest }
+}
+
+/// The label for an explicit pair: the shared base when both sides
+/// read as L/R, else the left side's name.
+fn pair_base(left: &str, right: &str) -> String {
+    match (lr_split(left), lr_split(right)) {
+        (Some((b1, false)), Some((b2, true))) if b1 == b2 => b1,
+        _ => format!("{left} "),
+    }
 }
 
 /// Condense adjacent single-port L/R rows into one pair row (drawn as
@@ -215,13 +247,15 @@ fn merge_lr_pairs(
     dir_str: &str,
     expanded: &HashMap<String, bool>,
     aliases: &HashMap<String, String>,
+    pairs: &[(u64, u64)],
 ) -> Vec<PortRow> {
     let display = |row: &PortRow| -> String {
         let d = aliases
             .get(&format!("{}:{}", node.name, row.label))
             .cloned()
             .unwrap_or_else(|| row.label.clone());
-        strip_channel_prefix(&d, row.chan.0)
+        let d = strip_channel_prefix(&d, row.chan.0);
+        strip_any_number_prefix(&d).to_owned()
     };
     let mut out: Vec<PortRow> = Vec::new();
     for mut row in rows {
@@ -242,9 +276,17 @@ fn merge_lr_pairs(
             && prev.kind == row.kind;
         let base = if pairable {
             let (prev_label, row_label) = (display(&prev), display(&row));
-            match (lr_split(&prev_label), lr_split(&row_label)) {
-                (Some((b1, false)), Some((b2, true))) if b1 == b2 => Some(b1.to_owned()),
-                _ => None,
+            // An explicit pair (a bus's config, a device's stereo link)
+            // wins; the L/R reading of the labels is the fallback.
+            let explicit =
+                matches!((prev.chan.0, row.chan.0), (Some(l), Some(r)) if pairs.contains(&(l, r)));
+            if explicit {
+                Some(pair_base(&prev_label, &row_label))
+            } else {
+                match (lr_split(&prev_label), lr_split(&row_label)) {
+                    (Some((b1, false)), Some((b2, true))) if b1 == b2 => Some(b1),
+                    _ => None,
+                }
             }
         } else {
             None
@@ -268,11 +310,15 @@ fn merge_lr_pairs(
             out.push(row);
             continue;
         }
-        let trimmed = base.trim_end_matches(['_', ' ', '-', '.', '/']);
+        let (stem, tags) = match base.find(" [") {
+            Some(i) => base.split_at(i),
+            None => (base.as_str(), ""),
+        };
+        let trimmed = stem.trim_end_matches(['_', ' ', '-', '.', '/']);
         let label = if trimmed.is_empty() {
-            "L/R".to_owned()
+            format!("L/R{tags}")
         } else {
-            format!("{trimmed} L/R")
+            format!("{trimmed} L/R{tags}")
         };
         out.push(PortRow {
             label,
@@ -306,6 +352,7 @@ fn build_rows(
     direction: PortDirection,
     expanded: &HashMap<String, bool>,
     aliases: &HashMap<String, String>,
+    pairs: &[(u64, u64)],
 ) -> Vec<PortRow> {
     let is_aliased = |p: &PwPort| aliases.contains_key(&format!("{}:{}", node.name, p.name));
     let dir_str = match direction {
@@ -428,7 +475,7 @@ fn build_rows(
             segment(&mut out_rows, seg);
         }
     }
-    merge_lr_pairs(out_rows, node, dir_str, expanded, aliases)
+    merge_lr_pairs(out_rows, node, dir_str, expanded, aliases, pairs)
 }
 
 /// Does a port belong on the given media tab? `Other` (control/dsp
@@ -450,6 +497,10 @@ pub struct Filters<'a> {
     /// search matches what the user sees, and aliased ports stay out
     /// of collapsed groups.
     pub aliases: &'a HashMap<String, String>,
+    /// Explicit stereo pairs by `node.name`: (left, right) channel
+    /// numbers as port-name suffixes (`input_AUX10`/`input_AUX11` →
+    /// (10, 11)). Bus pairs today; device stereo links next.
+    pub pairs: &'a HashMap<String, Vec<(u64, u64)>>,
     /// Drop monitor ports entirely (cables through them disappear).
     pub hide_monitors: bool,
     /// Per-column collapse: collapsed columns render cards as headers
@@ -554,6 +605,7 @@ pub fn compute_layout(
         // light guides) right. Applications — anything that also
         // carries audio, or a stream — stay whole in the middle,
         // since their MIDI mostly routes within themselves.
+        let node_pairs = filters.pairs.get(&node.name).map_or(&[][..], Vec::as_slice);
         let is_app = node_ports.iter().any(|p| p.media_kind == MediaKind::Audio)
             || node.media_class.starts_with("Stream");
         if filters.tab == MediaKind::Midi && !is_app {
@@ -564,25 +616,41 @@ pub fn compute_layout(
                     PortDirection::Output,
                     expanded,
                     filters.aliases,
+                    node_pairs,
                 );
                 if let Some(column) = columns.get_mut(COL_INPUTS) {
                     column.push(make_card(rows, COL_INPUTS, format!("{}-out", node.id)));
                 }
             }
             if !ins.is_empty() {
-                let rows = build_rows(node, &ins, PortDirection::Input, expanded, filters.aliases);
+                let rows = build_rows(
+                    node,
+                    &ins,
+                    PortDirection::Input,
+                    expanded,
+                    filters.aliases,
+                    node_pairs,
+                );
                 if let Some(column) = columns.get_mut(COL_OUTPUTS) {
                     column.push(make_card(rows, COL_OUTPUTS, format!("{}-in", node.id)));
                 }
             }
         } else {
-            let mut rows = build_rows(node, &ins, PortDirection::Input, expanded, filters.aliases);
+            let mut rows = build_rows(
+                node,
+                &ins,
+                PortDirection::Input,
+                expanded,
+                filters.aliases,
+                node_pairs,
+            );
             rows.extend(build_rows(
                 node,
                 &outs,
                 PortDirection::Output,
                 expanded,
                 filters.aliases,
+                node_pairs,
             ));
             let col = column_of(node);
             if let Some(column) = columns.get_mut(col) {
@@ -716,4 +784,37 @@ fn port_anchors(cards: &[CardLayout]) -> HashMap<u32, (f64, f64)> {
         }
     }
     anchors
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::{lr_split, pair_base, strip_any_number_prefix};
+
+    #[test]
+    fn reaper_numbers_never_block_a_pair() {
+        assert_eq!(strip_any_number_prefix("11 - OH L"), "OH L");
+        assert_eq!(strip_any_number_prefix("65 - Kick [DSP]"), "Kick [DSP]");
+        assert_eq!(strip_any_number_prefix("Sphere L"), "Sphere L");
+        assert_eq!(lr_split("OH L"), Some(("OH ".to_owned(), false)));
+        assert_eq!(lr_split("OH R"), Some(("OH ".to_owned(), true)));
+    }
+
+    #[test]
+    fn tags_ride_after_the_side() {
+        assert_eq!(
+            lr_split("Vox 1 L [DSP]"),
+            Some(("Vox 1  [DSP]".to_owned(), false))
+        );
+        assert_eq!(
+            lr_split("Vox 1 R [DSP]"),
+            Some(("Vox 1  [DSP]".to_owned(), true))
+        );
+        assert_eq!(lr_split("Vox 2 [DSP]"), None);
+    }
+
+    #[test]
+    fn explicit_pair_without_lr_names_uses_the_left_name() {
+        assert_eq!(pair_base("Sphere L", "Sphere R"), "Sphere ");
+        assert_eq!(pair_base("Room Far", "Room Near"), "Room Far ");
+    }
 }
