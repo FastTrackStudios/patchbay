@@ -36,10 +36,13 @@ pub const PAN_RIGHT: u8 = 62;
 /// Level/send attenuation meaning -inf (confirmed for `send`).
 pub const ATTENUATION_OFF: u8 = 96;
 
-/// `set_trim_config` / `get_trim_configs` id of the LINE IN trims (confirmed).
+/// `set_trim_config` / `get_trim_configs` id of the LINE IN trims
+/// (confirmed; the panel's `TrimID.LINE_IN`).
 pub const TRIM_LINE_IN: u8 = 2;
-/// TODO(unconfirmed): probable LINE OUT trim id.
-pub const TRIM_LINE_OUT: u8 = 3;
+/// The LINE OUT trims (the panel's `TrimID.LINE_OUT`, read with
+/// `get_trim_configs {ext3: 1}`). `TrimID.MONITOR` is 0; the panel never
+/// reads it on a Galaxy32, so neither does patchbay.
+pub const TRIM_LINE_OUT: u8 = 1;
 /// Trim reference: `whole`/`fract` are dB of attenuation below this (dBu).
 pub const TRIM_REFERENCE_DBU: f64 = 22.0;
 /// Trim `control`: 0 = ALL (ganged), 1 = MANUAL (per channel).
@@ -48,6 +51,22 @@ pub const TRIM_CONTROL_OPTIONS: [&str; 2] = ["ALL", "MANUAL"];
 /// `set_dim` / `set_mute` / `set_mono` / `set_volume` output id of the
 /// main monitor.
 pub const MONITOR_OUTPUT: u8 = 0;
+/// `set_volume` / `set_mute` id of the LINE OUT master (the panel's trim
+/// tab binds `line_out_vol` and `line_out_mute` to 1); cyclic
+/// `volumes_and_mutes[1]`.
+pub const LINE_OUT_OUTPUT: u8 = 1;
+
+/// `set_panning_law` values, in the panel's dropdown order.
+pub const PANNING_LAWS: [&str; 4] = ["0 dB", "-6 dB", "-3 dB", "-4.5 dB"];
+
+/// Mic emulation channels (`get_mic_emulations` entries).
+pub const MIC_EMUS: u8 = 8;
+/// EQ bands per surround channel (`get_surround` `strips`).
+pub const SURROUND_BANDS: u8 = 16;
+/// ADAT input gains in the cyclic state (`adat_gains`, `set_adat_gain`).
+pub const ADAT_GAINS: u8 = 16;
+/// S/PDIF input gains in the cyclic state (`spdif_gains`, `set_spdif_gain`).
+pub const SPDIF_GAINS: u8 = 2;
 
 /// AFX strips (`set_afx_order` arg 0 is `0..AFX_STRIPS`).
 pub const AFX_STRIPS: u8 = 32;
@@ -70,8 +89,20 @@ pub mod ext2 {
     pub const AFX_REMAINING: u64 = 21;
     /// `get_afx_strip_order {ext3: strip}`.
     pub const AFX_STRIP_ORDER: u64 = 25;
-    /// `get_*_links {ext3: table}` (stereo links).
+    /// `get_*_links {ext3: table}` (stereo links). Never `ext3` 0
+    /// (`get_preamps_links`): it wedges the Galaxy32's report engine
+    /// until a power cycle.
     pub const LINKS: u64 = 11;
+    /// `get_hdx_compensation_delays`.
+    pub const HDX_DELAYS: u64 = 14;
+    /// `get_panning_law`.
+    pub const PANNING_LAW: u64 = 18;
+    /// `get_mic_emulations`.
+    pub const MIC_EMULATIONS: u64 = 22;
+    /// `get_surround {ext3: channel}`.
+    pub const SURROUND: u64 = 26;
+    /// `get_surround_global`.
+    pub const SURROUND_GLOBAL: u64 = 27;
 }
 
 /// One stereo-link table (`get_*_links`, ext2 11): one `linked` flag per
@@ -92,6 +123,9 @@ pub struct LinkTable {
     /// The source group whose channel pairs it links (empty: not a
     /// router source, e.g. the mixer's input strips).
     pub group: &'static str,
+    /// Whether patchbay writes it (`set_stereo_link [ext3, pair, 0|1]`,
+    /// the call the panel sends for these tables).
+    pub writable: bool,
 }
 
 const fn link(key: &'static str, method: &'static str, ext3: u8, group: &'static str) -> LinkTable {
@@ -100,16 +134,22 @@ const fn link(key: &'static str, method: &'static str, ext3: u8, group: &'static
         method,
         ext3,
         group,
+        writable: true,
     }
 }
 
-/// The stereo-link tables patchbay reads (read-only; patchbay never
-/// sends `set_stereo_link`).
-pub const LINK_TABLES: [LinkTable; 4] = [
+/// The stereo-link tables patchbay reads. `mic_line` (the panel reads it,
+/// six flags) has no Galaxy32 control to say what it pairs, so it stays
+/// read-only. `get_preamps_links` (`ext3` 0) is never read.
+pub const LINK_TABLES: [LinkTable; 5] = [
     link("adat", "get_adats_links", 1, "ADAT_IN0"),
     link("spdif", "get_spdifs_links", 2, "SPDIF_IN0"),
     link("mixer", "get_mixer_links", 3, ""),
     link("afx", "get_afx_links", 4, "AFX_OUT0"),
+    LinkTable {
+        writable: false,
+        ..link("mic_line", "get_mic_line_links", 7, "")
+    },
 ];
 
 /// The link table of a source group, if it has one.

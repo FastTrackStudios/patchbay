@@ -12,12 +12,12 @@
     clippy::too_many_lines
 )]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use patchbay_antelope::{Announce, Call, FrameDecoder, encode_frame};
+use patchbay_antelope::{AfxCatalog, Announce, Call, FrameDecoder, encode_frame};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -33,6 +33,11 @@ pub struct State {
     /// Stereo-link tables by `ext3` (1 ADAT, 2 S/PDIF, 3 mixer, 4 AFX):
     /// one flag per channel pair.
     pub links: HashMap<u64, Vec<u64>>,
+    /// AFX instance configs by `(type_id, inst)`: the fields in schema
+    /// order, as the last `set_<name>_conf` left them (zeros before).
+    pub afx_conf: HashMap<(u64, u64), Vec<Value>>,
+    /// Methods the fake leaves unanswered (a device that times out).
+    pub silent: HashSet<String>,
     pub dim: u64,
     pub calls: Vec<Call>,
     pub initialized: bool,
@@ -73,6 +78,8 @@ impl State {
         );
         s.links
             .insert(4, flags(32, &[0, 3, 8, 10, 11, 12, 13, 14, 15]));
+        // `get_mic_line_links` (ext3 7): six flags, none set.
+        s.links.insert(7, flags(6, &[]));
         s
     }
 }
@@ -95,6 +102,9 @@ pub fn handle(st: &mut State, call: &Call) -> Option<Value> {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let arg = |i: usize| call.args.get(i).and_then(Value::as_u64).unwrap();
+    if st.silent.contains(&call.method) {
+        return None;
+    }
     match call.method.as_str() {
         "get_routing" => {
             let cfg: Vec<Value> = st.routing[&ext3]
@@ -159,7 +169,8 @@ pub fn handle(st: &mut State, call: &Call) -> Option<Value> {
                 json!({"trim_id": ext3, "control": 1, "levels": levels}),
             ))
         }
-        "get_adats_links" | "get_spdifs_links" | "get_mixer_links" | "get_afx_links" => {
+        "get_adats_links" | "get_spdifs_links" | "get_mixer_links" | "get_afx_links"
+        | "get_mic_line_links" => {
             let flags: Vec<Value> = st.links[&ext3]
                 .iter()
                 .map(|l| json!({"linked": l}))
@@ -170,9 +181,69 @@ pub fn handle(st: &mut State, call: &Call) -> Option<Value> {
             st.links.get_mut(&arg(0)).unwrap()[usize::try_from(arg(1)).unwrap()] = arg(2);
             None
         }
+        // The sections, as the live Galaxy32 answered them (2026-12-15).
+        "get_panning_law" => Some(single(18, 0, json!({"panning": 3}))),
+        "get_mic_emulations" => Some(single(
+            22,
+            0,
+            json!(vec![
+                json!({"ch_swap": 0, "emu_model": 0, "pattern": 50, "target": 0});
+                8
+            ]),
+        )),
+        "get_surround" => {
+            let strips: Vec<Value> = (0..16)
+                .map(|_| json!({"eq_freq": 1000, "eq_ftype": 2, "eq_gain": 0, "eq_qual": 71}))
+                .collect();
+            Some(single(
+                26,
+                ext3,
+                json!({"delay": 0, "gain": 600, "invert": 0, "strips": strips}),
+            ))
+        }
+        "get_surround_global" => {
+            let band = json!({"hp_bypass": 0, "hp_freq": 80, "hp_ftype": 0, "hp_order": 0,
+                              "level": 600, "lp_bypass": 0, "lp_freq": 80, "lp_ftype": 0,
+                              "lp_order": 0, "mute": 0});
+            Some(single(
+                27,
+                0,
+                json!({"channels_count": 16, "crossover": vec![band; 2]}),
+            ))
+        }
+        "get_hdx_compensation_delays" => Some(single(
+            14,
+            0,
+            json!(vec![json!({"delays": vec![0; 32]}); 2]),
+        )),
+        m if m.starts_with("set_") && m.ends_with("_conf") => {
+            st.afx_conf
+                .insert((arg(0), arg(1)), call.args[2..].to_vec());
+            None
+        }
+        m if m.starts_with("get_") && m.ends_with("_conf") => afx_conf_reply(st, call, ext3),
         "get_bogus" => Some(json!({"type": "single", "contents": "", "COMMAND_STATUS": "FAIL"})),
         _ => None,
     }
+}
+
+/// The reply to a per-instance AFX read (`get_<name>_conf [inst]`, `ext3`
+/// = bit 31 | type id): `[{enabled, <every field>}]`, as the device sends.
+fn afx_conf_reply(st: &State, call: &Call, ext3: u64) -> Option<Value> {
+    const SINGLE_INSTANCE: u64 = 0x8000_0000;
+    if ext3 & SINGLE_INSTANCE == 0 {
+        return None;
+    }
+    let ty = ext3 & !SINGLE_INSTANCE;
+    let inst = call.args.first().and_then(Value::as_u64)?;
+    let cat = AfxCatalog::load().unwrap();
+    let effect = cat.by_type(u8::try_from(ty).ok()?)?;
+    let values = st.afx_conf.get(&(ty, inst));
+    let mut entry = json!({"enabled": 1});
+    for (i, f) in effect.fields.iter().enumerate() {
+        entry[&f.name] = values.and_then(|v| v.get(i)).cloned().unwrap_or(json!(0));
+    }
+    Some(single(7, ext3, json!([entry])))
 }
 
 pub async fn serve(stream: TcpStream, st: Arc<Mutex<State>>) {

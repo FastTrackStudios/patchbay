@@ -59,5 +59,13 @@ name = "galaxy_links"
 required-features = ["server"]
 
 [[example]]
+name = "galaxy_probe"
+required-features = ["server"]
+
+[[example]]
+name = "galaxy_params_live"
+required-features = ["server"]
+
+[[example]]
 name = "galaxy_write_test"
 required-features = ["server"]
