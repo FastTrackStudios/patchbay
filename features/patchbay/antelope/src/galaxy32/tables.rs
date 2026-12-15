@@ -70,6 +70,54 @@ pub mod ext2 {
     pub const AFX_REMAINING: u64 = 21;
     /// `get_afx_strip_order {ext3: strip}`.
     pub const AFX_STRIP_ORDER: u64 = 25;
+    /// `get_*_links {ext3: table}` (stereo links).
+    pub const LINKS: u64 = 11;
+}
+
+/// One stereo-link table (`get_*_links`, ext2 11): one `linked` flag per
+/// channel PAIR of a peripheral (pair `k` = channels `2k`, `2k+1`).
+///
+/// Confirmed against the panel's own startup writes: `get_mixer_links`
+/// reads back exactly the `set_stereo_link(3, i, 1)` the panel sends (64
+/// entries: 4 mixers × 16 strip pairs). The others are read the same way
+/// (`get_spdifs_links` has one entry for the two S/PDIF channels).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkTable {
+    /// Param path segment (`link/<key>/<pair>`).
+    pub key: &'static str,
+    /// The read.
+    pub method: &'static str,
+    /// Its `ext3` (also `set_stereo_link`'s `periph_id`).
+    pub ext3: u8,
+    /// The source group whose channel pairs it links (empty: not a
+    /// router source, e.g. the mixer's input strips).
+    pub group: &'static str,
+}
+
+const fn link(key: &'static str, method: &'static str, ext3: u8, group: &'static str) -> LinkTable {
+    LinkTable {
+        key,
+        method,
+        ext3,
+        group,
+    }
+}
+
+/// The stereo-link tables patchbay reads (read-only; patchbay never
+/// sends `set_stereo_link`).
+pub const LINK_TABLES: [LinkTable; 4] = [
+    link("adat", "get_adats_links", 1, "ADAT_IN0"),
+    link("spdif", "get_spdifs_links", 2, "SPDIF_IN0"),
+    link("mixer", "get_mixer_links", 3, ""),
+    link("afx", "get_afx_links", 4, "AFX_OUT0"),
+];
+
+/// The link table of a source group, if it has one.
+#[must_use]
+pub fn link_table_for(group: &str) -> Option<&'static LinkTable> {
+    LINK_TABLES
+        .iter()
+        .find(|t| !t.group.is_empty() && t.group == group)
 }
 
 /// Clock sources in panel order. Index = `set_sync_source` arg (inferred

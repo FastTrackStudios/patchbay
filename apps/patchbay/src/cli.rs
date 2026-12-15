@@ -10,6 +10,7 @@
 mod cli_bus;
 mod cli_device;
 mod cli_mix;
+mod cli_names;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -64,7 +65,15 @@ enum Cmd {
     /// List nodes (aliases shown; `--json` for the full record).
     Nodes,
     /// List a node's ports with aliases (`node` = name, label, or alias).
+    /// `--json` gives each port with its `alias` (the user's, else the
+    /// name derived from the device's routing).
     Ports { node: String },
+    /// Derived port names: what each interface channel carries, from the
+    /// device's live routing, with stereo pairs. See `patchbay names --help`.
+    Names {
+        #[command(subcommand)]
+        cmd: cli_names::NamesCmd,
+    },
     /// List links in name form.
     Links,
     /// Link an output to an input: `connect <node>:<port> <node>:<port>`
@@ -624,6 +633,12 @@ async fn main() -> eyre::Result<()> {
 
     match cli.cmd {
         Cmd::Serve { .. } => {}
+        Cmd::Names { cmd } => {
+            if cli.local {
+                cli_device::settle_local(&c).await;
+            }
+            cli_names::run(&c, cmd, cli.json).await?;
+        }
         Cmd::Device { cmd } => {
             if cli.local {
                 cli_device::settle_local(&c).await;
@@ -792,34 +807,73 @@ async fn main() -> eyre::Result<()> {
         Cmd::Ports { node } => {
             let g = ok_or_msg(c.graph().await)?;
             let aliases = alias_map(ok_or_msg(c.aliases().await)?);
-            let n = find_node(&g, &aliases, &node)?;
-            let mut ports: Vec<_> = g.ports.iter().filter(|p| p.node_id == n.id).collect();
-            // Inputs before outputs, then by name.
+            // An interface's source and sink share one label ("Galaxy
+            // 32"): a label that names several nodes lists them all.
+            let by_label: Vec<&PwNode> = g
+                .nodes
+                .iter()
+                .filter(|n| n.label.eq_ignore_ascii_case(node.trim()))
+                .collect();
+            let nodes = if by_label.len() > 1 {
+                by_label
+            } else {
+                vec![find_node(&g, &aliases, &node)?]
+            };
+            // Inputs before outputs, then by channel number, then name.
             let dir_rank = |d: PortDirection| u8::from(d == PortDirection::Output);
-            ports.sort_by(|a, b| {
-                (dir_rank(a.direction), &a.name).cmp(&(dir_rank(b.direction), &b.name))
-            });
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&ports)?);
-                return Ok(());
+            let order = |p: &&patchbay::proto::PwPort| {
+                (
+                    dir_rank(p.direction),
+                    patchbay::proto::split_port_number(&p.name)
+                        .map(|(prefix, n)| (prefix.to_owned(), n)),
+                    p.name.clone(),
+                )
+            };
+            let mut out: Vec<serde_json::Value> = Vec::new();
+            for n in nodes {
+                let mut ports: Vec<_> = g.ports.iter().filter(|p| p.node_id == n.id).collect();
+                ports.sort_by_key(order);
+                let alias_of = |p: &patchbay::proto::PwPort| {
+                    aliases
+                        .get(&format!("{}:{}", n.name, p.name))
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                if cli.json {
+                    // Each port as the engine has it, plus its node and
+                    // alias (the user's, else the derived name).
+                    for p in ports {
+                        let mut v = serde_json::to_value(p).unwrap_or_default();
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("node".to_owned(), serde_json::Value::from(n.name.clone()));
+                            obj.insert("alias".to_owned(), serde_json::Value::from(alias_of(p)));
+                        }
+                        out.push(v);
+                    }
+                    continue;
+                }
+                println!("{} [{}] — {} ports", n.label, n.name, ports.len());
+                for p in ports {
+                    let alias = alias_of(p);
+                    println!(
+                        "  [{:>4}] {:<4} {:<28}{}",
+                        p.id,
+                        if p.direction == PortDirection::Input {
+                            "in"
+                        } else {
+                            "out"
+                        },
+                        p.name,
+                        if alias.is_empty() {
+                            String::new()
+                        } else {
+                            format!("  → {alias}")
+                        }
+                    );
+                }
             }
-            println!("{} [{}] — {} ports", n.label, n.name, ports.len());
-            for p in ports {
-                let alias = aliases
-                    .get(&format!("{}:{}", n.name, p.name))
-                    .map(|a| format!("  → {a}"))
-                    .unwrap_or_default();
-                println!(
-                    "  [{:>4}] {:<4} {:<28}{}",
-                    p.id,
-                    if p.direction == PortDirection::Input {
-                        "in"
-                    } else {
-                        "out"
-                    },
-                    p.name,
-                    alias
-                );
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
             }
         }
         Cmd::Links => {

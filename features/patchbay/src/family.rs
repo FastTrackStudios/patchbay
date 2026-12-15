@@ -269,6 +269,16 @@ pub trait DeviceFamily: Send + Sync + 'static {
     /// soft, telling "found nothing" ([`ConnectError::NotFound`]) from
     /// "found but unreachable" ([`ConnectError::Failed`]).
     fn connect(&self, config: DeviceConfig, ctx: ConnectCtx) -> ConnectFuture;
+
+    /// Its port naming: what each channel of the device's host-audio
+    /// node carries, derived from the device's routing
+    /// ([`crate::naming`]). The hub re-derives on every routing or name
+    /// change and the engine applies the result as aliases on the
+    /// matching `PipeWire` ports, under the user's own. The default has
+    /// none.
+    fn port_namer(&self) -> Option<Arc<dyn crate::naming::PortNamer>> {
+        None
+    }
 }
 
 /// The families the hub runs over, in registration order (which is the

@@ -440,8 +440,30 @@ fn EngineScope(props: EngineScopeProps) -> Element {
                     tracing::warn!("device_events subscription ended: {e:?}");
                 }
             });
+            // A routing, link or name change renames the interface's
+            // ports (the engine re-derives them): re-read the aliases
+            // once the burst has settled.
+            let pending = Rc::new(std::cell::Cell::new(false));
             while let Ok(Some(ev)) = rx.recv().await {
-                crate::ui::devices::apply_device_event(ev.get());
+                let ev = ev.get();
+                let renames = match &ev.event {
+                    crate::proto::DeviceEventKind::RouteChanged { .. }
+                    | crate::proto::DeviceEventKind::SnapshotReplaced
+                    | crate::proto::DeviceEventKind::Online => true,
+                    crate::proto::DeviceEventKind::ParamChanged { path, .. } => {
+                        path.ends_with("/name") || path.starts_with("link/")
+                    }
+                    crate::proto::DeviceEventKind::Offline => false,
+                };
+                crate::ui::devices::apply_device_event(ev);
+                if renames && !pending.replace(true) {
+                    let (pending, handle) = (Rc::clone(&pending), link.handle.clone());
+                    spawn(async move {
+                        state::sleep_secs(1).await;
+                        pending.set(false);
+                        state::refresh_meta(&handle).await;
+                    });
+                }
             }
         }
     });

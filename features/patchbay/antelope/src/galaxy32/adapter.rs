@@ -498,7 +498,7 @@ impl Galaxy32Adapter {
                     value,
                 });
             }
-            ParamPath::MeasuredRate | ParamPath::Locked => {
+            ParamPath::MeasuredRate | ParamPath::Locked | ParamPath::Link { .. } => {
                 return Err(DeviceError::ReadOnly(path.to_owned()));
             }
             ParamPath::AfxEffect { strip, slot } => {
@@ -721,6 +721,13 @@ impl Galaxy32Adapter {
         }
         if let Some(s) = dev.state() {
             raw.extend(state_params(&s));
+        }
+        // Stereo links: what the derived port names pair by.
+        for table in &tables::LINK_TABLES {
+            let flags = dev.get_links(table).await?;
+            for (pair, linked) in (0..=u8::MAX).zip(flags) {
+                raw.push((params::link_path(table, pair), ParamValue::Toggle(linked)));
+            }
         }
         let trims = dev.get_trim_config(TRIM_LINE_IN).await?;
         raw.push((

@@ -58,6 +58,8 @@ struct SlotState {
 struct Slot {
     config: DeviceConfig,
     state: Mutex<SlotState>,
+    /// Its family's port naming, if any ([`DeviceFamily::port_namer`]).
+    naming: Option<super::naming::NamingCtx>,
 }
 
 impl Slot {
@@ -139,20 +141,37 @@ impl DeviceHub {
     ///
     /// Needs a tokio runtime to supervise; without one (a sync caller)
     /// the devices are listed but stay offline.
-    pub(crate) fn start(presets: Arc<PresetStore>, families: &Families) -> Self {
-        Self::start_with(
+    pub(crate) fn start(
+        presets: Arc<PresetStore>,
+        families: &Families,
+        naming: Arc<super::naming::PortNaming>,
+    ) -> Self {
+        Self::start_inner(
             presets,
             families,
             &ConnectCtx::new(Arc::new(DiscoveryCache::open())),
+            &naming,
         )
     }
 
     /// [`Self::start`] with the connect context given (a test's in-memory
     /// discovery cache).
+    #[cfg(test)]
     pub(crate) fn start_with(
         presets: Arc<PresetStore>,
         families: &Families,
         ctx: &ConnectCtx,
+    ) -> Self {
+        Self::start_inner(presets, families, ctx, &Arc::default())
+    }
+
+    /// [`Self::start_with`], recording derived port names in `naming`
+    /// (the engine's, which its alias and route planning read).
+    pub(crate) fn start_inner(
+        presets: Arc<PresetStore>,
+        families: &Families,
+        ctx: &ConnectCtx,
+        naming: &Arc<super::naming::PortNaming>,
     ) -> Self {
         let events = architect::PubSub::sliding(4096);
         // Each family's info and defaults, asked once and guarded: a
@@ -195,8 +214,18 @@ impl DeviceHub {
                 }
                 (false, Some(_), Some(_)) => (DeviceLinkState::Connecting, String::new()),
             };
+            let naming_ctx =
+                kind.as_ref()
+                    .and_then(guarded_namer)
+                    .map(|namer| super::naming::NamingCtx {
+                        namer,
+                        config: config.clone(),
+                        presets: Arc::clone(&presets),
+                        naming: Arc::clone(naming),
+                    });
             let slot = Arc::new(Slot {
                 config,
+                naming: naming_ctx,
                 state: Mutex::new(SlotState {
                     adapter: None,
                     info: None,
@@ -226,6 +255,62 @@ impl DeviceHub {
             presets,
             infos,
         }
+    }
+
+    /// Re-derive the port names of `query` (any device addressing; empty
+    /// = every device that names its ports), importing the vendor's
+    /// channel names the config lacks first when `import` is set.
+    /// Returns how many devices were derived.
+    pub(crate) async fn refresh_port_names(
+        &self,
+        query: &str,
+        import: bool,
+    ) -> Result<u32, PatchbayError> {
+        let slots: Vec<Arc<Slot>> = if query.is_empty() {
+            self.slots.clone()
+        } else {
+            vec![Arc::clone(self.resolve(query)?)]
+        };
+        let mut n = 0_u32;
+        for slot in slots {
+            let Some(ctx) = &slot.naming else { continue };
+            if import {
+                ctx.import(true).await;
+            }
+            let Ok(adapter) = slot.adapter() else {
+                continue;
+            };
+            ctx.derive(&adapter, &slot.id()).await;
+            n = n.saturating_add(1);
+        }
+        Ok(n)
+    }
+
+    /// Rename a device-side channel (`ADAT_IN0:1`) in patchbay's own
+    /// channel names (empty clears it), then re-derive that device.
+    pub(crate) async fn set_channel_name(
+        &self,
+        query: &str,
+        channel: String,
+        name: String,
+    ) -> Result<(), PatchbayError> {
+        let slot = Arc::clone(self.resolve(query)?);
+        let device = slot.config.name.clone();
+        let presets = Arc::clone(&self.presets);
+        tokio::task::spawn_blocking(move || {
+            presets.set_channel_names(&device, [(channel, name)], false)
+        })
+        .await
+        .map_err(|e| PatchbayError::Internal(e.to_string()))?;
+        if let (Some(ctx), Ok(adapter)) = (&slot.naming, slot.adapter()) {
+            ctx.derive(&adapter, &slot.id()).await;
+        }
+        Ok(())
+    }
+
+    /// Config name of the device `query` addresses.
+    pub(crate) fn device_name(&self, query: &str) -> Result<String, PatchbayError> {
+        self.resolve(query).map(|s| s.config.name.clone())
     }
 
     /// What each family is, in order: asked once, when the hub started.
@@ -514,6 +599,14 @@ fn guarded_info(family: &Arc<dyn DeviceFamily>) -> FamilyInfo {
     })
 }
 
+/// A family's port naming, or none when asking panicked.
+fn guarded_namer(family: &Arc<dyn DeviceFamily>) -> Option<Arc<dyn crate::naming::PortNamer>> {
+    std::panic::catch_unwind(AssertUnwindSafe(|| family.port_namer())).unwrap_or_else(|panic| {
+        tracing::warn!(kind = family.kind(), panic = %panic_text(&*panic), "patchbay: a device family's port_namer() panicked");
+        None
+    })
+}
+
 /// A family's default devices, or none when asking panicked.
 fn guarded_defaults(family: &Arc<dyn DeviceFamily>) -> Vec<DeviceConfig> {
     std::panic::catch_unwind(AssertUnwindSafe(|| family.defaults())).unwrap_or_else(|panic| {
@@ -583,6 +676,17 @@ async fn supervise(
                 }
                 tracing::info!(device = %id, name = %slot.config.name, "device online");
                 publish(&events, &id, DeviceEventKind::Online);
+                // Derived port names follow the device for this session.
+                let naming = slot.naming.clone().and_then(|ctx| {
+                    let rx =
+                        std::panic::catch_unwind(AssertUnwindSafe(|| adapter.subscribe())).ok()?;
+                    Some(tokio::spawn(super::naming::run(
+                        ctx,
+                        Arc::clone(&adapter),
+                        id.clone(),
+                        rx,
+                    )))
+                });
                 let reason = loop {
                     match rx.recv().await {
                         Ok(DeviceEvent::Offline) => break "connection closed".to_owned(),
@@ -599,6 +703,9 @@ async fn supervise(
                     st.adapter = None;
                     st.link = DeviceLinkState::Offline;
                     st.error.clone_from(&reason);
+                }
+                if let Some(task) = naming {
+                    task.abort();
                 }
                 tracing::warn!(device = %id, %reason, "device offline; reconnecting");
                 publish(&events, &id, DeviceEventKind::Offline);

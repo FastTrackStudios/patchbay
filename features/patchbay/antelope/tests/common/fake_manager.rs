@@ -30,6 +30,9 @@ pub struct State {
     pub routing: HashMap<u64, Vec<[u64; 2]>>,
     pub mixers: HashMap<u64, Vec<Value>>,
     pub afx: HashMap<u64, Vec<Value>>,
+    /// Stereo-link tables by `ext3` (1 ADAT, 2 S/PDIF, 3 mixer, 4 AFX):
+    /// one flag per channel pair.
+    pub links: HashMap<u64, Vec<u64>>,
     pub dim: u64,
     pub calls: Vec<Call>,
     pub initialized: bool,
@@ -53,6 +56,23 @@ impl State {
         for (strip, inst) in [(24u64, 0u64), (25, 1), (31, 2), (30, 3), (29, 4), (28, 5)] {
             s.afx.insert(strip, vec![json!({"type": 59, "inst": inst})]);
         }
+        // The live Galaxy's tables (2026-12-14): mixer pairs as the
+        // panel links them at startup, AFX pairs 1, 4, 9, 11-16.
+        let flags = |n: usize, on: &[usize]| (0..n).map(|i| u64::from(on.contains(&i))).collect();
+        s.links.insert(1, flags(8, &[]));
+        s.links.insert(2, flags(1, &[]));
+        s.links.insert(
+            3,
+            flags(
+                64,
+                &[
+                    0, 1, 3, 8, 10, 11, 12, 13, 14, 15, 16, 17, 19, 24, 26, 27, 28, 29, 30, 31, 32,
+                    34, 51, 63,
+                ],
+            ),
+        );
+        s.links
+            .insert(4, flags(32, &[0, 3, 8, 10, 11, 12, 13, 14, 15]));
         s
     }
 }
@@ -138,6 +158,17 @@ pub fn handle(st: &mut State, call: &Call) -> Option<Value> {
                 ext3,
                 json!({"trim_id": ext3, "control": 1, "levels": levels}),
             ))
+        }
+        "get_adats_links" | "get_spdifs_links" | "get_mixer_links" | "get_afx_links" => {
+            let flags: Vec<Value> = st.links[&ext3]
+                .iter()
+                .map(|l| json!({"linked": l}))
+                .collect();
+            Some(single(11, ext3, Value::Array(flags)))
+        }
+        "set_stereo_link" => {
+            st.links.get_mut(&arg(0)).unwrap()[usize::try_from(arg(1)).unwrap()] = arg(2);
+            None
         }
         "get_bogus" => Some(json!({"type": "single", "contents": "", "COMMAND_STATUS": "FAIL"})),
         _ => None,

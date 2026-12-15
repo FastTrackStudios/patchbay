@@ -88,8 +88,12 @@ How the Galaxy32 maps to the generic model:
   `mixer/{m}/reverb/*`, `monitor/{volume,mute,dim,mono}`,
   `trim/line_in/{control,1-32}`, `clock/{sync_source,sample_rate}` (enum,
   disruptive), `clock/{measured_rate,locked}` (read-only),
-  `afx/strip/{s}/slot/{k}/effect` (enum index = effect type id) and
-  `afx/strip/{s}/slot/{k}/{field}`.
+  `afx/strip/{s}/slot/{k}/effect` (enum index = effect type id),
+  `afx/strip/{s}/slot/{k}/{field}` and the read-only stereo links
+  `link/{adat,spdif,mixer,afx}/{pair}` (`get_*_links`, one flag per channel
+  pair; `get_mixer_links` is exactly what the panel's startup
+  `set_stereo_link(3, i, 1)` writes; also updated from `set_stereo_link`
+  notifications).
 - **AFX.** Inserting an effect allocates the lowest instance id that no strip
   uses, which is how the panel does it. Effect configs are positional
   `set_<name>_conf [type_id, inst_id, fields…]` calls taken from the schema.
@@ -381,6 +385,113 @@ apps/patchbay/src/cli_device.rs         `patchbay device …`
   disruptive params unless `allow_disruptive` is set. Disruptive writes go
   first (a scene recall or clock change lands before the fine params) and
   every item gets a status. `diff` is the same plan with nothing written.
+
+## Derived port names
+
+An interface's `PipeWire` channels are named after what is actually on
+them, from the device's own live routing: the Galaxy's `capture_AUX4`
+(or `capture_5` under the `pro-audio` profile) reads `DAW In 5 · Evo DI 1`
+because DAW IN 5 is routed from ADAT IN 1, which the user named "Evo DI 1".
+
+```
+src/naming.rs                    the family side: PortNamer, build_side (one label + pair
+                                 builder for every family), lr_split / pair_name, aux_channel
+src/server/devices/naming.rs     the engine side: a task per online device re-derives on
+                                 RouteChanged / SnapshotReplaced / relevant ParamChanged
+                                 (300 ms debounce); PortNaming → aliases against the live graph
+src/proto/naming.rs              DerivedNames / DerivedSide / DerivedChannel / DerivedPair,
+                                 DevicePortNames (the `port_names` view), ChannelNameEntry
+antelope/src/galaxy32/naming.rs  GalaxyNamer        apollo/src/apollo/naming.rs  ApolloNamer
+apps/patchbay/src/cli_names.rs   `patchbay names show|refresh|set|channels`
+```
+
+- **A family opts in** with `DeviceFamily::port_namer`. Its `derive` gets
+  the device's `current()` snapshot and patchbay's channel names and
+  returns, per side (capture / playback), what each host-node channel
+  carries. Read only: a namer never writes to the device.
+- **Label format**, number first so ordering stays obvious, one format for
+  every family:
+
+  | case | label |
+  |---|---|
+  | named source | `DAW In 5 · Evo DI 1` |
+  | unnamed source | `DAW In 6 · Line In 9` (the vendor's default name) |
+  | unrouted | `DAW In 16 · —` |
+  | playback, nothing known | `DAW Out 4`; unnamed but routed: `DAW Out 26 · → Line Out 26 +1` |
+  | Apollo, renamed strip | `In 1 · MIC/LINE/HIZ 1 · Guitar 1 DI` |
+  | a stereo pair, as one thing | `DAW In 7–8 · Sphere (L/R)` |
+  | each port of that pair | `DAW In 7–8 · Sphere L` / `DAW In 7–8 · Sphere R` |
+
+  A pair's name is the shared base of L/R names (`Sphere`), a range for
+  consecutive numbers (`AFX Out 7–8`), else `A / B`, part by part across
+  ` · `.
+- **Stereo pairs**, strongest evidence first (an even channel and the next
+  one): the device's own link (`device`: Galaxy `link/*`, Apollo strip
+  `Stereo`), a source that is stereo by nature (`inherent`: a Galaxy mixer
+  bus), the kernel's channel map naming them L/R (`map`: io_map `MON
+  L`/`MON R`), and only when the device gives no link, channel names
+  ending in L/R (`name`: `Sphere L`/`Sphere R`, `GTR 1L`/`GTR 1R`). A
+  channel the device links elsewhere never pairs by name. A device's
+  explicit "not linked" counts as no link (the Galaxy's S/PDIF reads
+  unlinked, its L/R names still pair it). Every port keeps its own alias,
+  so single ports stay addressable; the pair's ports end in ` L`/` R` with
+  one base, which the canvas already draws as one row and wires 1:1 as a
+  unit.
+- **Matching a device to its nodes: the ALSA card id**, `alsa.id` (or the
+  card in `object.path`, `alsa:acp:Galaxy32:…`), kept on `PwNode.alsa_card`.
+  Node names carry the PCI path and the profile
+  (`alsa_input.pci-0000_6f_00.0.multichannel-input` becomes
+  `…pro-input-0` after a profile change; the x16D's gains a `.25`
+  suffix after a re-probe) and port names follow the profile
+  (`capture_AUX0` vs `capture_1`); the card id survives all of it. Derived
+  aliases are computed against the live graph every time they are read and
+  never stored, so a node that appears later is named the moment it does.
+  Galaxy: card `Galaxy32`. Apollo: the card whose
+  `/proc/asound/card*/io_map` `model` line is the daemon's `device/model`
+  (`Apollo x16D` → `x16D`, `Apollo Twin X` → `X`), re-found on every
+  derivation, so card renumbering is harmless. Two units of one model are
+  not told apart yet.
+- **User aliases win.** `aliases()` returns the user's aliases, then the
+  derived name of every port the user has not named; route planning
+  (`routes`) resolves against the same set. Derived names never enter the
+  config's `aliases`.
+- **Channel names are patchbay's** (`channel_names` in the config, keyed
+  `<GROUP>:<1-based channel>`, e.g. `ADAT_IN0:1`). A family may import its
+  vendor's names (`PortNamer::import_names`): once, when the config has
+  none for the device, and on `names refresh --import`; an import never
+  overwrites a name. `names set galaxy32 ADAT_IN0:1 "Bass DI"` renames and
+  re-derives at once.
+- **Galaxy32.** `capture_<n>` is DAW IN `n` (`COM_REC0`/`COM_REC1`),
+  named after its routed source; `playback_<n>` is DAW OUT `n`
+  (`COM_PLAY0`/`COM_PLAY1`), named by the user, else by where the device
+  sends it (`feeds` in the JSON lists every destination). Names are imported
+  from the Antelope panel's `persistence.JSON`
+  (`~/.local/share/open-antelope/.AntelopeAudio/galaxy32/`, override
+  `PATCHBAY_ANTELOPE_PERSISTENCE`; `TMP_ROUTING.routing_matrix[].channels[]`,
+  read only, never written: the panel rewrites it). Placeholders (`9`,
+  `M`, `O1`) are not names. Routing changes made from the panel reach
+  patchbay as notifications or through the adapter's 5 s re-read, then
+  re-derive.
+- **Apollo.** `/proc/asound/card<N>/io_map` (open-apollo's driver) says
+  what the kernel actually streams on each ALSA channel, so its name
+  **wins** (`DANTE 3`, `MIC/LINE/HIZ 1`, `MON L`). The daemon's
+  `/inputroutes` names the strip feeding it (`IN.<IOType>` channel `k` →
+  the `k`-th input strip of that type); a strip the user renamed adds its
+  name, and its `Stereo` flag pairs it. Playback names come from io_map's
+  `play:` section; `feeds` are the `/outputroutes` destinations.
+- **Follow-ups.** The Yamaha TF slots in as a `PortNamer` for its USB
+  node (card `TF`) once its input patch is readable. A pair is shown and
+  wired as one row on the canvas through its `… L`/`… R` port names; named
+  routes (`routes`) and `connect_one_to_one` still address single ports
+  (a pair endpoint is not modelled). A bank with most channels named stays
+  grouped on the canvas, so its pairs show when the bank is expanded.
+
+```bash
+patchbay names show "Galaxy 32" --json      # derived channels, pairs, ports + the user's alias beside each
+patchbay ports "Galaxy 32" --json           # every port of both Galaxy nodes, with its alias
+patchbay names refresh galaxy32 --import    # re-import missing panel names, re-derive
+patchbay names set galaxy32 ADAT_IN0:1 "Bass DI"
+```
 
 ## Adding an adapter
 

@@ -155,6 +155,10 @@ impl DeviceFamily for ApolloFamily {
         let family = self.clone();
         Box::pin(async move { family.connect_entry(config, ctx).await })
     }
+
+    fn port_namer(&self) -> Option<std::sync::Arc<dyn patchbay::naming::PortNamer>> {
+        Some(std::sync::Arc::new(crate::ApolloNamer))
+    }
 }
 
 /// `host` / `host:port` (default port 4710).
