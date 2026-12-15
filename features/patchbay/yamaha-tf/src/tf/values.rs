@@ -14,6 +14,14 @@ pub const MIN_FINITE_DB: f64 = -138.0;
 pub const MAX_DB: f64 = 10.0;
 /// Pan/balance extent on the wire (-63 = L63 … +63 = R63).
 pub const PAN_RANGE: i32 = 63;
+/// Meter reading of 0 dBFS. Readings step 1 dB (checked live on a TF1:
+/// the `PostOn` − `PreFader` gap tracks the fader to the dB); the offset
+/// is the Companion module's `dB = raw − 126`.
+pub const METER_ZERO_RAW: u8 = 126;
+/// Lowest finite meter reading (raw 1).
+pub const METER_MIN_DB: f64 = -125.0;
+/// Highest meter reading (raw 127).
+pub const METER_MAX_DB: f64 = 1.0;
 /// `PrePost` options (index = wire value).
 pub const PRE_POST: [&str; 2] = ["post", "pre"];
 
@@ -36,6 +44,15 @@ pub fn raw_to_db(raw: i64) -> f64 {
     i32::try_from(raw).map_or(f64::NEG_INFINITY, |r| f64::from(r) / 100.0)
 }
 
+/// A raw meter reading → dBFS; 0 (below the floor) → -inf.
+#[must_use]
+pub fn meter_db(raw: u8) -> f64 {
+    if raw == 0 {
+        return f64::NEG_INFINITY;
+    }
+    f64::from(raw) - f64::from(METER_ZERO_RAW)
+}
+
 /// dB → dB×100. `-inf` and anything below [`MIN_FINITE_DB`] → -32768.
 /// `None` for NaN or above [`MAX_DB`].
 #[must_use]
@@ -56,6 +73,10 @@ pub fn param_kind(kind: ValueKind, vocab: &Vocab) -> ParamKind {
         ValueKind::Level => ParamKind::Level {
             min_db: MIN_FINITE_DB,
             max_db: MAX_DB,
+        },
+        ValueKind::Meter => ParamKind::Level {
+            min_db: METER_MIN_DB,
+            max_db: METER_MAX_DB,
         },
         ValueKind::Toggle => ParamKind::Toggle,
         ValueKind::Pan => ParamKind::Pan,
@@ -84,6 +105,7 @@ pub fn decode(kind: ValueKind, raw: &RcpValue, vocab: &mut Vocab) -> Option<Para
         (ValueKind::Int { .. }, RcpValue::Int(n)) => ParamValue::Int(*n),
         (ValueKind::Text { .. }, RcpValue::Str(s)) => ParamValue::Text(s.clone()),
         (ValueKind::Label(v), RcpValue::Str(s)) => ParamValue::Enum(vocab.intern(v, s)?),
+        (ValueKind::Meter, RcpValue::Int(n)) => ParamValue::Level(meter_db(u8::try_from(*n).ok()?)),
         (ValueKind::Opaque, v) => ParamValue::Text(match v {
             RcpValue::Int(n) => n.to_string(),
             RcpValue::Str(s) => s.clone(),
@@ -132,7 +154,7 @@ pub fn encode(kind: ValueKind, value: &ParamValue, vocab: &Vocab) -> Result<RcpV
             .name(v, *i)
             .map(|s| RcpValue::Str(s.to_owned()))
             .ok_or_else(|| format!("option index {i} out of range")),
-        (ValueKind::Opaque, _) => Err("read-only".to_owned()),
+        (ValueKind::Opaque | ValueKind::Meter, _) => Err("read-only".to_owned()),
         _ => Err("value type doesn't fit the parameter".to_owned()),
     }
 }

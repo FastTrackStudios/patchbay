@@ -17,8 +17,16 @@
 //! sub/{name,color,icon,category,level,on}, sub/send/matrix/{1-4}/{level,on}
 //! dca/{1-8}/{name,color,icon,category,level,on}
 //! mutegroup/{1-6}/{on,name}
-//! scene/{current,title,modified,recall}
+//! scene/{current,title,modified,recall,store}
+//! meter/on                               (stream the meters below)
+//! meter/{in,stin,fxrtn,aux,matrix,stereo,sub}/…/{prehpf,preeq,prefader,poston}
 //! ```
+//!
+//! The table is data-driven: every `prminfo` row in a known block is
+//! mapped, a leaf without a curated name by its own address
+//! (`…/Foo/Bar` → `foo/bar`, `/{y}` appended for a y dimension, the
+//! type and range from the row), and every `mtrinfo` row becomes one
+//! read-only meter per channel.
 //!
 //! Skipped on purpose: the `DcaCh/*` and `ToStereo/Pan` aliases (their
 //! canonical twins are mapped; NOTIFYs on the aliases are normalized) and
@@ -28,7 +36,8 @@
 use std::collections::HashMap;
 
 use crate::error::{Result, TfError};
-use crate::rcp::reply::PrmInfo;
+use crate::rcp::reply::{MtrInfo, PrmInfo, PrmType};
+use crate::tf::values::NEG_INF_RAW;
 use crate::tf::vocab::VocabKind;
 
 /// `MIXER:Current/` prefix of every mapped address.
@@ -37,6 +46,20 @@ pub const CURRENT: &str = "MIXER:Current/";
 /// The console's `prminfo` table captured from a TF1 V4.55 (108 rows,
 /// verbatim reply lines). Fallback when live discovery fails.
 pub const TF1_PRMINFO_JSON: &str = include_str!("../../assets/tf1_prminfo.json");
+
+/// The console's `mtrinfo` table captured from a TF1 V4.55 (21 rows,
+/// verbatim reply lines). Fallback when live discovery fails.
+pub const TF1_MTRINFO_JSON: &str = include_str!("../../assets/tf1_mtrinfo.json");
+
+/// Parse [`TF1_MTRINFO_JSON`].
+///
+/// # Errors
+/// Only if the embedded asset is corrupt.
+pub fn embedded_mtrinfo() -> Result<Vec<MtrInfo>> {
+    let lines: Vec<String> = serde_json::from_str(TF1_MTRINFO_JSON)
+        .map_err(|e| TfError::Protocol(format!("embedded mtrinfo: {e}")))?;
+    lines.iter().map(|l| MtrInfo::parse_line(l)).collect()
+}
 
 /// Parse [`TF1_PRMINFO_JSON`].
 ///
@@ -139,7 +162,7 @@ pub enum Block {
 }
 
 impl Block {
-    fn parse(s: &str) -> Option<Self> {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "InCh" => Self::InCh,
             "StInCh" => Self::StInCh,
@@ -200,7 +223,7 @@ impl Block {
 
     /// `(path segment, display label)` of instance `x`; the path segment
     /// is `None` for the single SUB bus.
-    fn instance(self, x: u16) -> (Option<String>, String) {
+    pub(crate) fn instance(self, x: u16) -> (Option<String>, String) {
         let n = u32::from(x).saturating_add(1);
         match self {
             Self::Mono => (None, "SUB".to_owned()),
@@ -261,6 +284,9 @@ pub enum ValueKind {
     Label(VocabKind),
     /// Read-only opaque value (`Role`, `BusType`) rendered as text.
     Opaque,
+    /// A meter reading: raw 0 = below the floor (-inf), else
+    /// `raw - 126` dBFS in 1 dB steps.
+    Meter,
 }
 
 /// Scene pseudo-params.
@@ -274,6 +300,10 @@ pub enum SceneField {
     Modified,
     /// `scene/recall` — write `A05`/`B22` to recall (disruptive).
     Recall,
+    /// `scene/store` — write `A05`/`B22` to overwrite that scene with the
+    /// current mix (guarded like a disruptive write: needs the explicit
+    /// `--allow-disruptive`).
+    Store,
 }
 
 /// Where a param lives on the console.
@@ -290,6 +320,16 @@ pub enum Target {
     },
     /// A scene pseudo-param.
     Scene(SceneField),
+    /// Channel `x` of a meter stream (`mtrstart <address>`).
+    Meter {
+        /// Stream address, e.g. `MIXER:Current/InCh/PreFader`.
+        address: String,
+        /// 0-based channel in the frame.
+        x: u16,
+    },
+    /// `meter/on`: whether this adapter streams the meters (a session
+    /// setting of ours; changes nothing on the mixer).
+    MeterSwitch,
 }
 
 /// One mapped parameter.
@@ -310,8 +350,8 @@ pub struct ParamDef {
 }
 
 struct Leaf {
-    /// Path tail after the instance segment (may contain `{y}`).
-    tail: &'static str,
+    /// Path tail after the instance segment.
+    tail: String,
     kind: LeafKind,
     /// Which y-bus this is a send to (None = no y dimension).
     bus: Option<Bus>,
@@ -321,6 +361,8 @@ struct Leaf {
 
 #[derive(Clone, Copy)]
 enum LeafKind {
+    /// Not curated: decided from the `prminfo` row ([`generic_kind`]).
+    FromRow,
     Level,
     Toggle,
     Pan,
@@ -337,6 +379,8 @@ enum Bus {
     Aux,
     Sub,
     Matrix,
+    /// An uncurated y dimension: `…/{tail}/{y}`.
+    Index,
 }
 
 impl Bus {
@@ -346,6 +390,7 @@ impl Bus {
             Self::Aux => l.mix,
             Self::Sub => 1,
             Self::Matrix => l.mtrx,
+            Self::Index => u16::MAX,
         }
     }
 
@@ -355,31 +400,32 @@ impl Bus {
             Self::Aux => "AUX",
             Self::Sub => "SUB",
             Self::Matrix => "MATRIX",
+            Self::Index => "",
         }
     }
 }
 
-const fn leaf(tail: &'static str, kind: LeafKind) -> Leaf {
+fn leaf(tail: &str, kind: LeafKind) -> Leaf {
     Leaf {
-        tail,
+        tail: tail.to_owned(),
         kind,
         bus: None,
         read_only: false,
     }
 }
 
-const fn send(bus: Bus, tail: &'static str, kind: LeafKind) -> Leaf {
+fn send(bus: Bus, tail: &str, kind: LeafKind) -> Leaf {
     Leaf {
-        tail,
+        tail: tail.to_owned(),
         kind,
         bus: Some(bus),
         read_only: false,
     }
 }
 
-const fn info(tail: &'static str, kind: LeafKind) -> Leaf {
+fn info(tail: &str, kind: LeafKind) -> Leaf {
     Leaf {
-        tail,
+        tail: tail.to_owned(),
         kind,
         bus: None,
         read_only: true,
@@ -416,6 +462,55 @@ fn map_leaf(rest: &str) -> Option<Leaf> {
     })
 }
 
+/// A leaf the curated map doesn't name: its path from its own address
+/// (`Foo/Bar` → `foo/bar`), its kind from the row.
+fn generic_leaf(rest: &str, row: &PrmInfo) -> Leaf {
+    Leaf {
+        tail: rest.to_lowercase(),
+        kind: LeafKind::FromRow,
+        bus: (row.y_count > 1).then_some(Bus::Index),
+        read_only: false,
+    }
+}
+
+/// The value kind a `prminfo` row describes, for rows without a curated
+/// meaning.
+fn generic_kind(row: &PrmInfo) -> ValueKind {
+    match row.ty {
+        PrmType::Integer if row.unit == "dB" && row.min == NEG_INF_RAW && row.scale == 100 => {
+            ValueKind::Level
+        }
+        PrmType::Integer if row.min == 0 && row.max == 1 => ValueKind::Toggle,
+        PrmType::Integer => ValueKind::Int {
+            min: row.min,
+            max: row.max,
+        },
+        PrmType::String | PrmType::Binary => ValueKind::Text {
+            max_len: usize::try_from(row.max).unwrap_or(0),
+        },
+        PrmType::Other(_) => ValueKind::Opaque,
+    }
+}
+
+/// Label suffix naming a generic integer's unit and scale (`(dB ÷100)`),
+/// empty when there is nothing to say.
+fn unit_note(kind: ValueKind, row: &PrmInfo) -> String {
+    let ValueKind::Int { .. } = kind else {
+        return String::new();
+    };
+    match (row.unit.is_empty(), row.scale > 1) {
+        (true, false) => String::new(),
+        (false, false) => format!(" ({})", row.unit),
+        (true, true) => format!(" (÷{})", row.scale),
+        (false, true) => format!(" ({} ÷{})", row.unit, row.scale),
+    }
+}
+
+/// `prefader` / `PreFader` → the display and path form of a meter pickoff.
+fn pickoff_slug(pickoff: &str) -> String {
+    pickoff.to_lowercase()
+}
+
 /// Canonicalize alias addresses (`DcaCh/…` → `DCA/…`,
 /// `…/ToStereo/Pan` → `…/ToSt/Pan`) so NOTIFYs on either form map.
 #[must_use]
@@ -434,6 +529,7 @@ pub struct ParamTable {
     defs: Vec<ParamDef>,
     by_path: HashMap<String, usize>,
     by_rcp: HashMap<(String, u16, u16), usize>,
+    by_meter: HashMap<(String, u16), usize>,
     skipped: Vec<String>,
 }
 
@@ -468,6 +564,12 @@ impl ParamTable {
                 ValueKind::Text { max_len: 3 },
                 true,
             ),
+            (
+                SceneField::Store,
+                "store",
+                ValueKind::Text { max_len: 3 },
+                true,
+            ),
         ] {
             t.push(ParamDef {
                 path: format!("scene/{tail}"),
@@ -475,17 +577,104 @@ impl ParamTable {
                 target: Target::Scene(field),
                 kind,
                 writable,
-                disruptive: field == SceneField::Recall,
+                disruptive: matches!(field, SceneField::Recall | SceneField::Store),
             });
         }
         t
     }
 
+    /// Add one read-only meter per channel of every `mtrinfo` row
+    /// (`meter/in/3/prefader`), clamped to `limits`, and the `meter/on`
+    /// switch that streams them. Rows outside a known block are skipped.
+    #[must_use]
+    pub fn with_meters(mut self, rows: &[MtrInfo], limits: &ModelLimits) -> Self {
+        let mut any = false;
+        for row in rows {
+            if self.add_meter_row(row, limits) {
+                any = true;
+            } else {
+                self.skipped.push(row.address.clone());
+            }
+        }
+        if any {
+            self.push(ParamDef {
+                path: "meter/on".to_owned(),
+                label: "Stream the meters (meter/…) on this connection".to_owned(),
+                target: Target::MeterSwitch,
+                kind: ValueKind::Toggle,
+                writable: true,
+                disruptive: false,
+            });
+        }
+        self
+    }
+
+    fn add_meter_row(&mut self, row: &MtrInfo, limits: &ModelLimits) -> bool {
+        let Some((block, pickoff)) = row
+            .address
+            .strip_prefix(CURRENT)
+            .and_then(|rest| rest.split_once('/'))
+        else {
+            return false;
+        };
+        let Some(block) = Block::parse(block) else {
+            return false;
+        };
+        let slug = pickoff_slug(pickoff);
+        for x in 0..row.count.min(block.limit(limits)) {
+            let (seg, inst) = block.instance(x);
+            let base = seg.map_or_else(
+                || format!("meter/{}", block.slug()),
+                |s| format!("meter/{}/{s}", block.slug()),
+            );
+            self.push(ParamDef {
+                path: format!("{base}/{slug}"),
+                label: format!("{inst} meter {pickoff}"),
+                target: Target::Meter {
+                    address: row.address.clone(),
+                    x,
+                },
+                kind: ValueKind::Meter,
+                writable: false,
+                disruptive: false,
+            });
+        }
+        true
+    }
+
+    /// Every meter stream address in the table, in table order, once each.
+    #[must_use]
+    pub fn meter_streams(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for d in &self.defs {
+            if let Target::Meter { address, .. } = &d.target
+                && out.last() != Some(&address.as_str())
+            {
+                out.push(address);
+            }
+        }
+        out
+    }
+
+    /// The meter def for channel `x` of stream `address`.
+    #[must_use]
+    pub fn by_meter(&self, address: &str, x: u16) -> Option<&ParamDef> {
+        self.by_meter
+            .get(&(address.to_owned(), x))
+            .and_then(|&i| self.defs.get(i))
+    }
+
     fn push(&mut self, def: ParamDef) {
         let i = self.defs.len();
         self.by_path.insert(def.path.clone(), i);
-        if let Target::Rcp { address, x, y } = &def.target {
-            self.by_rcp.insert((address.clone(), *x, *y), i);
+        match &def.target {
+            Target::Rcp { address, x, y } => {
+                self.by_rcp.insert((address.clone(), *x, *y), i);
+            }
+            Target::Meter { address, x } => {
+                self.by_meter.insert((address.clone(), *x), i);
+            }
+            Target::Scene(_) | Target::MeterSwitch => {}
         }
         self.defs.push(def);
     }
@@ -498,14 +687,16 @@ impl ParamTable {
         let Some((block, rest)) = rest.split_once('/') else {
             return false;
         };
-        // `DcaCh` is an alias of `DCA` and not mapped.
+        // `DcaCh/…` and `…/ToStereo/Pan` are aliases; their twins are mapped.
+        if canonical_address(&row.address) != row.address || !row.readable {
+            return false;
+        }
         let Some(block) = Block::parse(block) else {
             return false;
         };
-        let Some(leaf) = map_leaf(rest) else {
-            return false;
-        };
+        let leaf = map_leaf(rest).unwrap_or_else(|| generic_leaf(rest, row));
         let kind = match leaf.kind {
+            LeafKind::FromRow => generic_kind(row),
             LeafKind::Level => ValueKind::Level,
             LeafKind::Toggle => ValueKind::Toggle,
             LeafKind::Pan => ValueKind::Pan,
@@ -520,6 +711,7 @@ impl ParamTable {
             LeafKind::Label(v) => ValueKind::Label(v),
             LeafKind::Opaque => ValueKind::Opaque,
         };
+        let note = unit_note(kind, row);
         let writable = row.writable && !leaf.read_only;
         let xs = row.x_count.min(block.limit(limits));
         let ys = leaf
@@ -536,7 +728,11 @@ impl ParamTable {
                 let (path, label) = match leaf.bus {
                     None => (
                         format!("{base}/{}", leaf.tail),
-                        format!("{inst} {}", leaf.tail),
+                        format!("{inst} {}{note}", leaf.tail),
+                    ),
+                    Some(Bus::Index) => (
+                        format!("{base}/{}/{n}", leaf.tail),
+                        format!("{inst} {} {n}{note}", leaf.tail),
                     ),
                     Some(Bus::Sub) => (
                         format!("{base}/send/sub/{}", leaf.tail),

@@ -592,3 +592,36 @@ Each row of §2 should then be annotated "verified on TF1 V4.55" or corrected.
   - Icons: "Blank", "Drumkit", "DynamicMic", "E.Bass", "E.Guitar", "Effect", "In-Ear", "Keyboard", "Media2", "Media3", "Organ", "PC", "Piano", "Speaker", "SubWoofer", "Wedge", "WirelessMic"
   - Categories: "FX RTN", "Guitars", "Others", "Output", "Vocal"
 - `Fader/On` 1 = channel ON (not muted).
+
+### 8.2 Results — run 2026-12-15 against TF1 V4.55 (reads; writes on an unused channel, restored)
+
+What RCP on this console exposes, and what it does not:
+
+- `prminfo 0..107` is still the whole parameter list (`prminfo 108` and every probe
+  up to 5000 → `ERROR prminfo InternalError`). `scninfo` and `prmlist` answer
+  `ERROR unknown UnknownCommand`. There is no other enumeration.
+- `mtrinfo 0..20` lists the meter streams (`mtrinfo 21` → `ERROR mtrinfo UnknownAddress`):
+  `OK mtrinfo <i> "<address>" <channels> level`, e.g.
+  `OK mtrinfo 1 "MIXER:Current/InCh/PreFader" 32 level`. Captured verbatim in
+  `features/patchbay/yamaha-tf/assets/tf1_mtrinfo.json`. Pickoffs: InCh PreHPF/PreFader/PostOn;
+  StInCh, FxRtnCh, Mix, Mtrx, St and Mono PreEQ/PreFader/PostOn. (InCh counts are 32 here, not 40.)
+- Meters: `mtrstart <address> <ms>` → `OK mtrstart <address>`, then
+  `NOTIFY mtr <address> level <hh> <hh> …` (one hex byte per channel) on that session only.
+  `mtrstop <address>` → `OK mtrstop <address>`. A bare `mtrstop` answers `WrongFormat`.
+  `get` on a meter address is `UnknownAddress`. Readings step **1 dB**: on live channels,
+  PostOn − PreFader matched the fader to the dB (−15.4 dB fader → −15, −5.25 → −5/−6). 0 means
+  below the floor. The 0 dBFS offset (`raw − 126`) is Companion's and was not measured.
+- `MIXER:Current/MuteMaster/Label/Name` is **read-only** (`r`) on V4.55, unlike the older dump.
+- Every guessed address for the functions below answers `ERROR get UnknownAddress`. Roughly 100
+  CL/QL/DM-style names were tried (`…/HPF/*`, `…/PEQ/*`, `…/EQ/*`, `…/Dyna1|2/*`, `…/Gate/*`,
+  `…/Comp/*`, `…/Insert/*`, `…/Delay/*`, `…/Phase`, `…/Port/HA/*`, `IO:Current/*HA*`,
+  `…/Phantom`, `…/48V`, `…/GainComp`, `…/Patch`, `…/DCA/Assign`, `…/MuteGrp|MuteGroup|MuteMaster/Assign`,
+  `…/ToSt/On`, `OmniOut|DanteOut|SlotOut|UsbOut/Patch`, `Rack|FxRack|Fx|Effect/*`, `GEQ/*`, `Cue/*`,
+  `Monitor/*`, `Osc/*`). So on the TF, RCP has **no** head-amp gain, +48 V, gain compensation,
+  input or output patch, HPF, EQ, gate, compressor, insert, delay, DCA or mute-group membership,
+  ST assign, FX type or parameters, or GEQ. Those exist only in the proprietary TF Editor / StageMix
+  protocol.
+- Writes verified (one round trip each on an unused, OFF channel at −inf feeding an OFF AUX,
+  read back, restored, and seen as `NOTIFY set` on a second session): channel name, color,
+  fader, ON, pan, AUX send level/on/pan/pre-post, FX send level/pre-post, SUB send level.
+  Pan quantizes to 1/63 (0.5 → R32). Never written: stereo/SUB/AUX masters, mute groups, scenes.

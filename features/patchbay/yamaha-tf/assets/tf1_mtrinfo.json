@@ -1,0 +1,23 @@
+[
+"OK mtrinfo 0 \"MIXER:Current/InCh/PreHPF\" 32 level",
+"OK mtrinfo 1 \"MIXER:Current/InCh/PreFader\" 32 level",
+"OK mtrinfo 2 \"MIXER:Current/InCh/PostOn\" 32 level",
+"OK mtrinfo 3 \"MIXER:Current/StInCh/PreEQ\" 4 level",
+"OK mtrinfo 4 \"MIXER:Current/StInCh/PreFader\" 4 level",
+"OK mtrinfo 5 \"MIXER:Current/StInCh/PostOn\" 4 level",
+"OK mtrinfo 6 \"MIXER:Current/FxRtnCh/PreEQ\" 4 level",
+"OK mtrinfo 7 \"MIXER:Current/FxRtnCh/PreFader\" 4 level",
+"OK mtrinfo 8 \"MIXER:Current/FxRtnCh/PostOn\" 4 level",
+"OK mtrinfo 9 \"MIXER:Current/Mix/PreEQ\" 20 level",
+"OK mtrinfo 10 \"MIXER:Current/Mix/PreFader\" 20 level",
+"OK mtrinfo 11 \"MIXER:Current/Mix/PostOn\" 20 level",
+"OK mtrinfo 12 \"MIXER:Current/Mtrx/PreEQ\" 4 level",
+"OK mtrinfo 13 \"MIXER:Current/Mtrx/PreFader\" 4 level",
+"OK mtrinfo 14 \"MIXER:Current/Mtrx/PostOn\" 4 level",
+"OK mtrinfo 15 \"MIXER:Current/St/PreEQ\" 2 level",
+"OK mtrinfo 16 \"MIXER:Current/St/PreFader\" 2 level",
+"OK mtrinfo 17 \"MIXER:Current/St/PostOn\" 2 level",
+"OK mtrinfo 18 \"MIXER:Current/Mono/PreEQ\" 1 level",
+"OK mtrinfo 19 \"MIXER:Current/Mono/PreFader\" 1 level",
+"OK mtrinfo 20 \"MIXER:Current/Mono/PostOn\" 1 level"
+]

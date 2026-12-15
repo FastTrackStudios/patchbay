@@ -17,7 +17,14 @@
 //!   `sscurrent_ex`/`ssrecall_ex` — the adapter waits a debounce, re-reads
 //!   everything, emits `ParamChanged` for what changed and then
 //!   [`DeviceEvent::SnapshotReplaced`]. Recall is disruptive and needs
-//!   [`WriteGuard::AllowDisruptive`].
+//!   [`WriteGuard::AllowDisruptive`]; so is scene **store**
+//!   (`ssupdate_ex`, which overwrites a scene without asking).
+//! - **Meters.** `mtrinfo` lists the meter streams; each channel is a
+//!   read-only `meter/…` param. They update only while `meter/on` is set
+//!   (this adapter then holds `mtrstart` streams open, renewing them, and
+//!   turns itself off after [`TfOptions::meter_hold`]), so a forgotten
+//!   watch never streams forever. Changes arrive as `ParamChanged`, at
+//!   most one per meter per frame and only when the reading moves.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -38,11 +45,12 @@ use tokio::task::JoinHandle;
 use crate::client::{Client, ClientEvent, ClientOptions, Notification};
 use crate::error::{Result, TfError};
 use crate::rcp::command::{Command, MAX_SCENE, SceneBank};
-use crate::rcp::reply::{ParamReply, PrmInfo, SceneCurrent, SceneInfo};
+use crate::rcp::reply::{MeterFrame, MtrInfo, ParamReply, PrmInfo, SceneCurrent, SceneInfo};
 use crate::tf::table::{
-    ModelLimits, ParamDef, ParamTable, SceneField, Target, ValueKind, embedded_prminfo,
+    ModelLimits, ParamDef, ParamTable, SceneField, Target, ValueKind, embedded_mtrinfo,
+    embedded_prminfo,
 };
-use crate::tf::values::{decode, encode, param_kind};
+use crate::tf::values::{decode, encode, meter_db, param_kind};
 use crate::tf::vocab::Vocab;
 
 /// Why `set_route` is unsupported.
@@ -51,6 +59,7 @@ pub const NO_ROUTING: &str = "Yamaha TF exposes no input, output or Dante patch 
 
 const PRMINFO_BATCH: u32 = 16;
 const PRMINFO_MAX: u32 = 1024;
+const MTRINFO_MAX: u32 = 256;
 
 /// Adapter tuning.
 #[derive(Debug, Clone)]
@@ -67,6 +76,12 @@ pub struct TfOptions {
     pub rescan_debounce: Duration,
     /// Concurrent `get`s during a full read (the client window also caps).
     pub read_concurrency: usize,
+    /// Meter frame interval while `meter/on` (`mtrstart … <ms>`).
+    pub meter_interval: Duration,
+    /// How often open meter streams are renewed (they lapse otherwise).
+    pub meter_renew: Duration,
+    /// `meter/on` turns itself off this long after it was last set on.
+    pub meter_hold: Duration,
 }
 
 impl Default for TfOptions {
@@ -79,6 +94,9 @@ impl Default for TfOptions {
             // The console answers a burst of 320 pipelined `get`s in
             // ~0.1 s; the full read is round-trip bound, not console bound.
             read_concurrency: 256,
+            meter_interval: Duration::from_millis(250),
+            meter_renew: Duration::from_secs(5),
+            meter_hold: Duration::from_secs(120),
         }
     }
 }
@@ -106,6 +124,8 @@ struct Core {
     events: broadcast::Sender<DeviceEvent>,
     online: AtomicBool,
     rescan: Notify,
+    /// Wakes the meter task when `meter/on` is written.
+    meter_switch: Notify,
     opts: TfOptions,
 }
 
@@ -190,7 +210,8 @@ impl Core {
         let label = scene.current.label();
         let mut v = vec![
             ("scene/current".to_owned(), ParamValue::Text(label.clone())),
-            ("scene/recall".to_owned(), ParamValue::Text(label)),
+            ("scene/recall".to_owned(), ParamValue::Text(label.clone())),
+            ("scene/store".to_owned(), ParamValue::Text(label)),
             (
                 "scene/modified".to_owned(),
                 ParamValue::Toggle(scene.current.modified),
@@ -265,6 +286,13 @@ impl Core {
     }
 
     fn on_notify(&self, n: &Notification) {
+        if n.verb == "mtr" {
+            match MeterFrame::from_args(&n.args) {
+                Ok(frame) => self.on_meter_frame(&frame),
+                Err(e) => tracing::debug!(error = %e, "yamaha: unreadable meter frame"),
+            }
+            return;
+        }
         if n.is_scene_change() {
             tracing::debug!(line = %n.line, "yamaha: scene change; scheduling re-read");
             self.rescan.notify_one();
@@ -287,6 +315,67 @@ impl Core {
             path: def.path.clone(),
             value: v,
         });
+    }
+
+    /// Readings → meter params; only moved readings are emitted.
+    fn on_meter_frame(&self, frame: &MeterFrame) {
+        let values = meter_values(&self.table, frame);
+        self.apply(values, true);
+    }
+
+    fn meters_on(&self) -> bool {
+        self.state.lock().values.get(METER_SWITCH) == Some(&ParamValue::Toggle(true))
+    }
+
+    fn set_meter_switch(&self, on: bool) {
+        self.apply(
+            vec![(METER_SWITCH.to_owned(), ParamValue::Toggle(on))],
+            true,
+        );
+        self.meter_switch.notify_one();
+    }
+
+    /// Every meter at -inf and `meter/on` off: what is shown before any
+    /// frame arrives, and after the streams stop.
+    fn meters_idle(&self) -> Vec<(String, ParamValue)> {
+        self.table
+            .defs()
+            .iter()
+            .filter_map(|d| match d.target {
+                Target::Meter { .. } => {
+                    Some((d.path.clone(), ParamValue::Level(f64::NEG_INFINITY)))
+                }
+                Target::MeterSwitch => Some((d.path.clone(), ParamValue::Toggle(false))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Open (or renew) every meter stream.
+    async fn start_meters(&self) -> Result<()> {
+        let ms = u32::try_from(self.opts.meter_interval.as_millis()).unwrap_or(u32::MAX);
+        for address in self.table.meter_streams() {
+            self.client.request(&Command::mtrstart(address, ms)).await?;
+        }
+        Ok(())
+    }
+
+    /// Close every meter stream and show the meters idle.
+    async fn stop_meters(&self) -> Result<()> {
+        for address in self.table.meter_streams() {
+            self.client.request(&Command::mtrstop(address)).await?;
+        }
+        let idle = self.meters_idle();
+        self.apply(idle, true);
+        Ok(())
+    }
+
+    async fn store(&self, bank: SceneBank, n: u8) -> Result<()> {
+        self.client.request(&Command::ssupdate(bank, n)).await?;
+        if let Some(scene) = self.read_scene().await? {
+            self.apply(Self::scene_values(&scene), true);
+        }
+        Ok(())
     }
 
     fn params(&self) -> Vec<Param> {
@@ -404,6 +493,89 @@ async fn rescanner(core: Arc<Core>) {
     }
 }
 
+/// Path of the meter switch.
+const METER_SWITCH: &str = "meter/on";
+
+/// The meter params a frame updates (channels the table doesn't map are
+/// ignored).
+fn meter_values(table: &ParamTable, frame: &MeterFrame) -> Vec<(String, ParamValue)> {
+    (0u16..)
+        .zip(&frame.raw)
+        .filter_map(|(x, &raw)| {
+            table
+                .by_meter(&frame.address, x)
+                .map(|d| (d.path.clone(), ParamValue::Level(meter_db(raw))))
+        })
+        .collect()
+}
+
+/// When a `meter/on` set now lapses (saturating: a huge hold never ends).
+fn hold_deadline(hold: Duration) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now.checked_add(hold).unwrap_or(now)
+}
+
+/// Keeps the meter streams open while `meter/on` is set: renews them
+/// every `meter_renew`, turns the switch off after `meter_hold`, and
+/// closes them when it goes off.
+async fn meterer(core: Arc<Core>) {
+    loop {
+        core.meter_switch.notified().await;
+        if !core.meters_on() {
+            continue;
+        }
+        let mut until = hold_deadline(core.opts.meter_hold);
+        while core.meters_on() {
+            if tokio::time::Instant::now() >= until {
+                core.set_meter_switch(false);
+                break;
+            }
+            if let Err(e) = core.start_meters().await {
+                tracing::warn!(error = %e, "yamaha: meter start failed");
+            }
+            let renew = tokio::time::sleep(core.opts.meter_renew);
+            tokio::select! {
+                () = renew => {}
+                () = core.meter_switch.notified() => {
+                    // Set on again: hold from now.
+                    until = hold_deadline(core.opts.meter_hold);
+                }
+            }
+        }
+        if let Err(e) = core.stop_meters().await {
+            tracing::warn!(error = %e, "yamaha: meter stop failed");
+        }
+    }
+}
+
+/// Enumerate `mtrinfo 0..` until the console answers ERROR.
+async fn discover_mtrinfo(client: &Client) -> Result<Vec<MtrInfo>> {
+    let mut rows = Vec::new();
+    for i in 0..MTRINFO_MAX {
+        match client.request(&Command::mtrinfo(i)).await {
+            Ok(reply) => rows.push(MtrInfo::from_args(&reply.args)?),
+            Err(TfError::Rejected { .. }) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(rows)
+}
+
+/// The meter table: the console's own, else the embedded TF1 capture.
+async fn meter_rows(client: &Client, discover: bool) -> Result<Vec<MtrInfo>> {
+    if !discover {
+        return embedded_mtrinfo();
+    }
+    match discover_mtrinfo(client).await {
+        Ok(rows) if !rows.is_empty() => Ok(rows),
+        Ok(_) => embedded_mtrinfo(),
+        Err(e) => {
+            tracing::warn!(error = %e, "yamaha: mtrinfo discovery failed; using the embedded TF1 table");
+            embedded_mtrinfo()
+        }
+    }
+}
+
 /// Enumerate `prminfo 0..` until the console answers ERROR.
 async fn discover_prminfo(client: &Client) -> Result<Vec<PrmInfo>> {
     let mut rows = Vec::new();
@@ -493,7 +665,8 @@ impl TfAdapter {
         } else {
             embedded_prminfo()?
         };
-        let table = ParamTable::build(&rows, &limits);
+        let meters = meter_rows(&client, opts.discover_params).await?;
+        let table = ParamTable::build(&rows, &limits).with_meters(&meters, &limits);
 
         let ident = opts
             .device_id
@@ -526,12 +699,15 @@ impl TfAdapter {
             events,
             online: AtomicBool::new(true),
             rescan: Notify::new(),
+            meter_switch: Notify::new(),
             opts,
         });
+        core.apply(core.meters_idle(), false);
         core.refresh(false).await?;
         let tasks = vec![
             tokio::spawn(pump(Arc::clone(&core), rx)),
             tokio::spawn(rescanner(Arc::clone(&core))),
+            tokio::spawn(meterer(Arc::clone(&core))),
         ];
         Ok(Self {
             inner: Arc::new(Inner { core, tasks }),
@@ -591,6 +767,28 @@ impl TfAdapter {
         }
         Ok(self.inner.core.recall(bank, n).await?)
     }
+
+    /// Overwrite scene `bank`/`n` (0–99) with the current mix
+    /// (`ssupdate_ex`, no confirmation on the console). Only with
+    /// [`WriteGuard::AllowDisruptive`], the caller's explicit flag.
+    ///
+    /// # Errors
+    /// [`DeviceError::DisruptiveWrite`] without the guard; console
+    /// rejection; connection errors.
+    pub async fn store_scene(
+        &self,
+        bank: SceneBank,
+        n: u8,
+        guard: WriteGuard,
+    ) -> Result<(), DeviceError> {
+        if guard != WriteGuard::AllowDisruptive {
+            return Err(DeviceError::DisruptiveWrite("scene/store".to_owned()));
+        }
+        if n > MAX_SCENE {
+            return Err(invalid("scene/store", "scene number must be 0..=99"));
+        }
+        Ok(self.inner.core.store(bank, n).await?)
+    }
 }
 
 // The trait's methods are async; `current` and `set_route` answer at once.
@@ -630,14 +828,30 @@ impl DeviceAdapter for TfAdapter {
             return Err(DeviceError::DisruptiveWrite(path.to_owned()));
         }
         match (&def.target, def.kind) {
-            (Target::Scene(SceneField::Recall), _) => {
+            (Target::Scene(field @ (SceneField::Recall | SceneField::Store)), _) => {
                 let ParamValue::Text(s) = &value else {
                     return Err(invalid(path, "expected text like `A05` or `B22`"));
                 };
                 let (bank, n) = parse_scene(s).map_err(|e| invalid(path, e.to_string()))?;
-                self.recall_scene(bank, n, guard).await
+                if *field == SceneField::Store {
+                    self.store_scene(bank, n, guard).await
+                } else {
+                    self.recall_scene(bank, n, guard).await
+                }
             }
-            (Target::Scene(_), _) | (_, ValueKind::Opaque) => {
+            (Target::MeterSwitch, _) => {
+                let ParamValue::Toggle(on) = value else {
+                    return Err(invalid(path, "expected on/off"));
+                };
+                core.set_meter_switch(on);
+                Ok(())
+            }
+            (
+                Target::Scene(SceneField::Current | SceneField::Title | SceneField::Modified)
+                | Target::Meter { .. },
+                _,
+            )
+            | (Target::Rcp { .. }, ValueKind::Opaque | ValueKind::Meter) => {
                 Err(DeviceError::ReadOnly(path.to_owned()))
             }
             (Target::Rcp { address, x, y }, _) => {

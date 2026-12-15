@@ -15,7 +15,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use patchbay_yamaha_tf::rcp::token::{quote, tokenize};
-use patchbay_yamaha_tf::{PrmInfo, PrmType, RcpValue, SceneBank, TF1_PRMINFO_JSON};
+use patchbay_yamaha_tf::{
+    PrmInfo, PrmType, RcpValue, SceneBank, TF1_MTRINFO_JSON, TF1_PRMINFO_JSON,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, broadcast};
@@ -25,6 +27,11 @@ use tokio::sync::{Mutex, broadcast};
 pub struct FakeState {
     pub rows: Vec<PrmInfo>,
     pub lines: Vec<String>,
+    pub mtr_lines: Vec<String>,
+    /// Meter streams opened (`mtrstart`) and not stopped.
+    pub meters: Vec<String>,
+    /// Scenes overwritten by `ssupdate_ex`.
+    pub stored: Vec<(SceneBank, u8)>,
     pub values: HashMap<(String, u16, u16), RcpValue>,
     pub log: Vec<String>,
     pub scene: (SceneBank, u8),
@@ -142,6 +149,32 @@ pub fn handle(st: &mut FakeState, line: &str) -> String {
             );
             format!("OK ssrecall_ex {} {n}", arg(1))
         }
+        "mtrinfo" => {
+            let i: usize = arg(1).parse().unwrap();
+            st.mtr_lines
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| "ERROR mtrinfo UnknownAddress".to_owned())
+        }
+        "mtrstart" => {
+            let a = arg(1);
+            if !st.meters.contains(&a) {
+                st.meters.push(a.clone());
+            }
+            format!("OK mtrstart {a}")
+        }
+        "mtrstop" if t.len() < 2 => "ERROR mtrstop WrongFormat".to_owned(),
+        "mtrstop" => {
+            let a = arg(1);
+            st.meters.retain(|m| *m != a);
+            format!("OK mtrstop {a}")
+        }
+        "ssupdate_ex" => {
+            let b = bank(&arg(1)).unwrap();
+            let n: u8 = arg(2).parse().unwrap();
+            st.stored.push((b, n));
+            format!("OK ssupdate_ex {} {n}", arg(1))
+        }
         other => format!("ERROR {other} UnknownCommand"),
     }
 }
@@ -167,6 +200,9 @@ impl Fake {
             state: Arc::new(Mutex::new(FakeState {
                 rows,
                 lines,
+                mtr_lines: serde_json::from_str(TF1_MTRINFO_JSON).unwrap(),
+                meters: Vec::new(),
+                stored: Vec::new(),
                 values: HashMap::new(),
                 log: Vec::new(),
                 scene: (SceneBank::B, 22),
