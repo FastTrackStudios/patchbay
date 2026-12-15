@@ -91,6 +91,13 @@ pub struct PwNode {
     /// reads back as `Unknown`).
     #[facet(default)]
     pub state: NodeState,
+    /// The ALSA card id of a hardware node (`Galaxy32`, `x16D`), from
+    /// `alsa.id` or the card in `object.path`; empty for every other
+    /// node. Stable across hot-plug, unlike the PCI path in `node.name`:
+    /// derived port names match a device to its nodes by it.
+    #[serde(default)]
+    #[facet(default)]
+    pub alsa_card: String,
 }
 
 /// A port on a node.

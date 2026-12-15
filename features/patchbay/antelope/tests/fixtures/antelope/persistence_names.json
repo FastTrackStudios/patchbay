@@ -1,0 +1,942 @@
+{
+  "TMP_ROUTING": {
+    "version": 5,
+    "routing_matrix": [
+      {
+        "group_id": "LINE_IN0",
+        "group_name": "LINE IN 1-32",
+        "channels": [
+          {
+            "name": "1",
+            "uniqueid": "LINE_IN0CH1",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "2",
+            "uniqueid": "LINE_IN0CH2",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "3",
+            "uniqueid": "LINE_IN0CH3",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "4",
+            "uniqueid": "LINE_IN0CH4",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "5",
+            "uniqueid": "LINE_IN0CH5",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "6",
+            "uniqueid": "LINE_IN0CH6",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "7",
+            "uniqueid": "LINE_IN0CH7",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "8",
+            "uniqueid": "LINE_IN0CH8",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "9",
+            "uniqueid": "LINE_IN0CH9",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "10",
+            "uniqueid": "LINE_IN0CH10",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "11",
+            "uniqueid": "LINE_IN0CH11",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "12",
+            "uniqueid": "LINE_IN0CH12",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "13",
+            "uniqueid": "LINE_IN0CH13",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "14",
+            "uniqueid": "LINE_IN0CH14",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "15",
+            "uniqueid": "LINE_IN0CH15",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "16",
+            "uniqueid": "LINE_IN0CH16",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "17",
+            "uniqueid": "LINE_IN0CH17",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "18",
+            "uniqueid": "LINE_IN0CH18",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "19",
+            "uniqueid": "LINE_IN0CH19",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "20",
+            "uniqueid": "LINE_IN0CH20",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "21",
+            "uniqueid": "LINE_IN0CH21",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "22",
+            "uniqueid": "LINE_IN0CH22",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "23",
+            "uniqueid": "LINE_IN0CH23",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "24",
+            "uniqueid": "LINE_IN0CH24",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "25",
+            "uniqueid": "LINE_IN0CH25",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "26",
+            "uniqueid": "LINE_IN0CH26",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "27",
+            "uniqueid": "LINE_IN0CH27",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "28",
+            "uniqueid": "LINE_IN0CH28",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "29",
+            "uniqueid": "LINE_IN0CH29",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "30",
+            "uniqueid": "LINE_IN0CH30",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "31",
+            "uniqueid": "LINE_IN0CH31",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "32",
+            "uniqueid": "LINE_IN0CH32",
+            "connected_to": "MUTE0CH1"
+          }
+        ]
+      },
+      {
+        "group_id": "COM_PLAY0",
+        "group_name": "DAW OUT 1-32",
+        "channels": [
+          {
+            "name": "G32 Daw L",
+            "uniqueid": "COM_PLAY0CH1",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "G32 Daw R",
+            "uniqueid": "COM_PLAY0CH2",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Click",
+            "uniqueid": "COM_PLAY0CH3",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "4",
+            "uniqueid": "COM_PLAY0CH4",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "5",
+            "uniqueid": "COM_PLAY0CH5",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "6",
+            "uniqueid": "COM_PLAY0CH6",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "7",
+            "uniqueid": "COM_PLAY0CH7",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "8",
+            "uniqueid": "COM_PLAY0CH8",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "9",
+            "uniqueid": "COM_PLAY0CH9",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "10",
+            "uniqueid": "COM_PLAY0CH10",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "11",
+            "uniqueid": "COM_PLAY0CH11",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "12",
+            "uniqueid": "COM_PLAY0CH12",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "13",
+            "uniqueid": "COM_PLAY0CH13",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "14",
+            "uniqueid": "COM_PLAY0CH14",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "15",
+            "uniqueid": "COM_PLAY0CH15",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "16",
+            "uniqueid": "COM_PLAY0CH16",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "17",
+            "uniqueid": "COM_PLAY0CH17",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "18",
+            "uniqueid": "COM_PLAY0CH18",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "19",
+            "uniqueid": "COM_PLAY0CH19",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "20",
+            "uniqueid": "COM_PLAY0CH20",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "21",
+            "uniqueid": "COM_PLAY0CH21",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "22",
+            "uniqueid": "COM_PLAY0CH22",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "23",
+            "uniqueid": "COM_PLAY0CH23",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "24",
+            "uniqueid": "COM_PLAY0CH24",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "25",
+            "uniqueid": "COM_PLAY0CH25",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "26",
+            "uniqueid": "COM_PLAY0CH26",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "27",
+            "uniqueid": "COM_PLAY0CH27",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "28",
+            "uniqueid": "COM_PLAY0CH28",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "29",
+            "uniqueid": "COM_PLAY0CH29",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "30",
+            "uniqueid": "COM_PLAY0CH30",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "31",
+            "uniqueid": "COM_PLAY0CH31",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "32",
+            "uniqueid": "COM_PLAY0CH32",
+            "connected_to": "MUTE0CH1"
+          }
+        ]
+      },
+      {
+        "group_id": "COM_PLAY1",
+        "group_name": "DAW OUT 33-64",
+        "channels": [
+          {
+            "name": "33",
+            "uniqueid": "COM_PLAY1CH33",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "34",
+            "uniqueid": "COM_PLAY1CH34",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "35",
+            "uniqueid": "COM_PLAY1CH35",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "36",
+            "uniqueid": "COM_PLAY1CH36",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "37",
+            "uniqueid": "COM_PLAY1CH37",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "38",
+            "uniqueid": "COM_PLAY1CH38",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "39",
+            "uniqueid": "COM_PLAY1CH39",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "40",
+            "uniqueid": "COM_PLAY1CH40",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "41",
+            "uniqueid": "COM_PLAY1CH41",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "42",
+            "uniqueid": "COM_PLAY1CH42",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "43",
+            "uniqueid": "COM_PLAY1CH43",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "44",
+            "uniqueid": "COM_PLAY1CH44",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "45",
+            "uniqueid": "COM_PLAY1CH45",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "46",
+            "uniqueid": "COM_PLAY1CH46",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "47",
+            "uniqueid": "COM_PLAY1CH47",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "48",
+            "uniqueid": "COM_PLAY1CH48",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "49",
+            "uniqueid": "COM_PLAY1CH49",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "50",
+            "uniqueid": "COM_PLAY1CH50",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "51",
+            "uniqueid": "COM_PLAY1CH51",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "52",
+            "uniqueid": "COM_PLAY1CH52",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "53",
+            "uniqueid": "COM_PLAY1CH53",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "54",
+            "uniqueid": "COM_PLAY1CH54",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "55",
+            "uniqueid": "COM_PLAY1CH55",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "56",
+            "uniqueid": "COM_PLAY1CH56",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "57",
+            "uniqueid": "COM_PLAY1CH57",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "58",
+            "uniqueid": "COM_PLAY1CH58",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "59",
+            "uniqueid": "COM_PLAY1CH59",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "60",
+            "uniqueid": "COM_PLAY1CH60",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "61",
+            "uniqueid": "COM_PLAY1CH61",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "62",
+            "uniqueid": "COM_PLAY1CH62",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "63",
+            "uniqueid": "COM_PLAY1CH63",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "64",
+            "uniqueid": "COM_PLAY1CH64",
+            "connected_to": "MUTE0CH1"
+          }
+        ]
+      },
+      {
+        "group_id": "DANTE_IN0",
+        "group_name": "DANTE IN 1-32",
+        "channels": [
+          {
+            "name": "Kick In",
+            "uniqueid": "DANTE_IN0CH1",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Kick Out",
+            "uniqueid": "DANTE_IN0CH2",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Snare Top",
+            "uniqueid": "DANTE_IN0CH3",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Snare Bottom",
+            "uniqueid": "DANTE_IN0CH4",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Tom 1",
+            "uniqueid": "DANTE_IN0CH5",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Tom 2",
+            "uniqueid": "DANTE_IN0CH6",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Tom 3",
+            "uniqueid": "DANTE_IN0CH7",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Tom 4",
+            "uniqueid": "DANTE_IN0CH8",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Hi-Hat",
+            "uniqueid": "DANTE_IN0CH9",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Ride",
+            "uniqueid": "DANTE_IN0CH10",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "OH L",
+            "uniqueid": "DANTE_IN0CH11",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "OH R",
+            "uniqueid": "DANTE_IN0CH12",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Room L",
+            "uniqueid": "DANTE_IN0CH13",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Room R",
+            "uniqueid": "DANTE_IN0CH14",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Acoustic/Vox",
+            "uniqueid": "DANTE_IN0CH15",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "16",
+            "uniqueid": "DANTE_IN0CH16",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Bass DI",
+            "uniqueid": "DANTE_IN0CH17",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Bass Amp",
+            "uniqueid": "DANTE_IN0CH18",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Bass Synth L",
+            "uniqueid": "DANTE_IN0CH19",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Bass Synth R",
+            "uniqueid": "DANTE_IN0CH20",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "GTR 1L",
+            "uniqueid": "DANTE_IN0CH21",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "GTR 1R",
+            "uniqueid": "DANTE_IN0CH22",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "GTR 2L",
+            "uniqueid": "DANTE_IN0CH23",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "GTR 2R",
+            "uniqueid": "DANTE_IN0CH24",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "KEYS 1L",
+            "uniqueid": "DANTE_IN0CH25",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "KEYS 1R",
+            "uniqueid": "DANTE_IN0CH26",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Lead Mic L",
+            "uniqueid": "DANTE_IN0CH27",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Lead Mic R",
+            "uniqueid": "DANTE_IN0CH28",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "V. Engineer",
+            "uniqueid": "DANTE_IN0CH29",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "TB Drums",
+            "uniqueid": "DANTE_IN0CH30",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "TB Bass",
+            "uniqueid": "DANTE_IN0CH31",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "TB Producer",
+            "uniqueid": "DANTE_IN0CH32",
+            "connected_to": "MUTE0CH1"
+          }
+        ]
+      },
+      {
+        "group_id": "ADAT_IN0",
+        "group_name": "ADAT IN 1-8",
+        "channels": [
+          {
+            "name": "Evo DI 1",
+            "uniqueid": "ADAT_IN0CH1",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Evo DI 2",
+            "uniqueid": "ADAT_IN0CH2",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Sphere L",
+            "uniqueid": "ADAT_IN0CH3",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Sphere R",
+            "uniqueid": "ADAT_IN0CH4",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "5",
+            "uniqueid": "ADAT_IN0CH5",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "6",
+            "uniqueid": "ADAT_IN0CH6",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Ray",
+            "uniqueid": "ADAT_IN0CH7",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Lewitt Ray",
+            "uniqueid": "ADAT_IN0CH8",
+            "connected_to": "MUTE0CH1"
+          }
+        ]
+      },
+      {
+        "group_id": "SPDIF_IN0",
+        "group_name": "SPDIF IN",
+        "channels": [
+          {
+            "name": "1",
+            "uniqueid": "SPDIF_IN0CH1",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "2",
+            "uniqueid": "SPDIF_IN0CH2",
+            "connected_to": "MUTE0CH1"
+          }
+        ]
+      },
+      {
+        "group_id": "AFX_OUT0",
+        "group_name": "AFX OUT 1-32",
+        "channels": [
+          {
+            "name": "1",
+            "uniqueid": "AFX_OUT0CH1",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "2",
+            "uniqueid": "AFX_OUT0CH2",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "3",
+            "uniqueid": "AFX_OUT0CH3",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "4",
+            "uniqueid": "AFX_OUT0CH4",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "5",
+            "uniqueid": "AFX_OUT0CH5",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "6",
+            "uniqueid": "AFX_OUT0CH6",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "7",
+            "uniqueid": "AFX_OUT0CH7",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "8",
+            "uniqueid": "AFX_OUT0CH8",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "9",
+            "uniqueid": "AFX_OUT0CH9",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "10",
+            "uniqueid": "AFX_OUT0CH10",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "11",
+            "uniqueid": "AFX_OUT0CH11",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "12",
+            "uniqueid": "AFX_OUT0CH12",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "13",
+            "uniqueid": "AFX_OUT0CH13",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "14",
+            "uniqueid": "AFX_OUT0CH14",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "15",
+            "uniqueid": "AFX_OUT0CH15",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "16",
+            "uniqueid": "AFX_OUT0CH16",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "17",
+            "uniqueid": "AFX_OUT0CH17",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "18",
+            "uniqueid": "AFX_OUT0CH18",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "19",
+            "uniqueid": "AFX_OUT0CH19",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "20",
+            "uniqueid": "AFX_OUT0CH20",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "21",
+            "uniqueid": "AFX_OUT0CH21",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "22",
+            "uniqueid": "AFX_OUT0CH22",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "23",
+            "uniqueid": "AFX_OUT0CH23",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "24",
+            "uniqueid": "AFX_OUT0CH24",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Sphere L",
+            "uniqueid": "AFX_OUT0CH25",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Sphere R",
+            "uniqueid": "AFX_OUT0CH26",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "27",
+            "uniqueid": "AFX_OUT0CH27",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Vox Alt",
+            "uniqueid": "AFX_OUT0CH28",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "Acoustic",
+            "uniqueid": "AFX_OUT0CH29",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "TB Drums",
+            "uniqueid": "AFX_OUT0CH30",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "TB Bass",
+            "uniqueid": "AFX_OUT0CH31",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "TB Engineer",
+            "uniqueid": "AFX_OUT0CH32",
+            "connected_to": "MUTE0CH1"
+          }
+        ]
+      },
+      {
+        "group_id": "MIXER_OUT1",
+        "group_name": "MIX2 OUT",
+        "channels": [
+          {
+            "name": "1",
+            "uniqueid": "MIXER_OUT1CH1",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "2",
+            "uniqueid": "MIXER_OUT1CH2",
+            "connected_to": "MUTE0CH1"
+          }
+        ]
+      },
+      {
+        "group_id": "MUTE0",
+        "group_name": "MUTE",
+        "channels": [
+          {
+            "name": "M",
+            "uniqueid": "MUTE0CH1",
+            "connected_to": "MUTE0CH1"
+          }
+        ]
+      },
+      {
+        "group_id": "OSCILLATOR0",
+        "group_name": "OSCILLATOR",
+        "channels": [
+          {
+            "name": "O1",
+            "uniqueid": "OSCILLATOR0CH1",
+            "connected_to": "MUTE0CH1"
+          },
+          {
+            "name": "O2",
+            "uniqueid": "OSCILLATOR0CH2",
+            "connected_to": "MUTE0CH1"
+          }
+        ]
+      }
+    ]
+  }
+}

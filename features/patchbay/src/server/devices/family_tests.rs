@@ -541,3 +541,158 @@ async fn a_failing_device_is_retried_with_backoff_not_in_a_loop() {
     assert!((2..=3).contains(&n), "{n} connect attempts in 3 s");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ── Derived port names ───────────────────────────────────────────────
+
+/// Names capture channel `k` of card `Fake` after the source routed to
+/// output `out:k`, by patchbay's channel names, else `Input <n>`.
+struct DeskNamer;
+
+impl crate::naming::PortNamer for DeskNamer {
+    fn import_names(&self, _config: &DeviceConfig) -> Vec<(String, String)> {
+        vec![("in:1".to_owned(), "Evo DI 1".to_owned())]
+    }
+
+    fn derive(
+        &self,
+        input: crate::naming::NamingInput,
+    ) -> crate::device::BoxFuture<'_, Result<crate::proto::DerivedNames, String>> {
+        Box::pin(async move {
+            let specs = input
+                .snapshot
+                .routes
+                .iter()
+                .map(|x| crate::naming::ChannelSpec {
+                    channel: u32::from(x.output.channel),
+                    carries: x.source.as_ref().map(|s| {
+                        let key = s.to_string();
+                        let name = input.names.get(&key).cloned().unwrap_or_else(|| {
+                            format!("Input {}", u32::from(s.channel).saturating_add(1))
+                        });
+                        crate::naming::Carried::new(name, key)
+                    }),
+                })
+                .collect();
+            Ok(crate::proto::DerivedNames {
+                card: "Fake".to_owned(),
+                sides: vec![crate::naming::build_side(
+                    crate::proto::PortSide::Capture,
+                    "In",
+                    specs,
+                )],
+            })
+        })
+    }
+}
+
+struct NamingFamily(Arc<Desk>);
+
+impl DeviceFamily for NamingFamily {
+    fn kind(&self) -> &'static str {
+        "fake-namer"
+    }
+
+    fn info(&self) -> FamilyInfo {
+        FamilyInfo {
+            kind: self.kind().to_owned(),
+            label: "Fake named desk".to_owned(),
+            platforms: Vec::new(),
+            available: true,
+            unavailable: String::new(),
+            origin: "linked".to_owned(),
+            discovers: true,
+        }
+    }
+
+    fn defaults(&self) -> Vec<DeviceConfig> {
+        vec![DeviceConfig::new("desk", self.kind())]
+    }
+
+    fn connect(&self, _config: DeviceConfig, _ctx: ConnectCtx) -> ConnectFuture {
+        let adapter: Adapter = Arc::new(FakeAdapter(Arc::clone(&self.0)));
+        Box::pin(async move { Ok(adapter) })
+    }
+
+    fn port_namer(&self) -> Option<Arc<dyn crate::naming::PortNamer>> {
+        Some(Arc::new(DeskNamer))
+    }
+}
+
+/// The desk's capture node, as `PipeWire` would show it.
+fn desk_graph() -> crate::server::store::GraphStore {
+    use crate::proto::PortDirection;
+    use crate::server::plan::fixtures::{node, port, store_with};
+    let mut n = node(7, "alsa_input.pci-0000_01_00.0.multichannel-input");
+    n.alsa_card = "Fake".to_owned();
+    store_with(
+        &[n],
+        &[port(70, 7, "capture_AUX0", PortDirection::Output)],
+        &[],
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn derived_names_import_once_then_follow_routing_and_renames() {
+    let dir = std::env::temp_dir().join(format!("patchbay-naming-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("patchbay.styx");
+    drop(std::fs::remove_file(&path));
+    let presets = Arc::new(PresetStore::open_at(path));
+    let desk = Desk::new();
+    let families = Families::new().with(NamingFamily(Arc::clone(&desk)));
+    let naming = Arc::new(super::naming::PortNaming::default());
+    let hub = DeviceHub::start_inner(
+        Arc::clone(&presets),
+        &families,
+        &ConnectCtx::new(Arc::new(DiscoveryCache::memory())),
+        &naming,
+    );
+    let graph = desk_graph();
+    let key = "alsa_input.pci-0000_01_00.0.multichannel-input:capture_AUX0";
+    let label = || naming.aliases(&graph).get(key).cloned().unwrap_or_default();
+
+    // Online: the vendor's names were imported, then derived.
+    until("the imported name", || label() == "In 1 · Evo DI 1").await;
+    assert_eq!(
+        presets
+            .channel_names("desk")
+            .get("in:1")
+            .map(String::as_str),
+        Some("Evo DI 1")
+    );
+
+    // The device's routing changes (another client): the name follows.
+    let adapter = FakeAdapter(Arc::clone(&desk));
+    adapter
+        .set_route(ChannelRef::new("out", 0), Some(ChannelRef::new("in", 1)))
+        .await
+        .unwrap();
+    until("the routing change", || label() == "In 1 · Input 2").await;
+    adapter
+        .set_route(ChannelRef::new("out", 0), None)
+        .await
+        .unwrap();
+    until("unrouted", || label() == "In 1 · —").await;
+
+    // A rename in patchbay re-derives at once.
+    adapter
+        .set_route(ChannelRef::new("out", 0), Some(ChannelRef::new("in", 1)))
+        .await
+        .unwrap();
+    until("routed again", || label() == "In 1 · Input 2").await;
+    hub.set_channel_name("desk", "in:2".to_owned(), "Keys".to_owned())
+        .await
+        .unwrap();
+    assert_eq!(label(), "In 1 · Keys");
+
+    // A param that is not a name or a route still re-derives only when
+    // the result changes: the generation stays put.
+    let gen_before = naming.views("desk", &graph, &Default::default())[0].generation;
+    adapter
+        .apply_param(LEVEL, ParamValue::Level(-6.0), WriteGuard::Normal)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let gen_after = naming.views("desk", &graph, &Default::default())[0].generation;
+    assert_eq!(gen_before, gen_after);
+}
