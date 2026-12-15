@@ -115,8 +115,13 @@ impl Unit {
     /// unit, and the daemons can swap ports after a driver reload).
     #[must_use]
     pub fn unit_key(&self) -> String {
-        self.hardware_key()
-            .unwrap_or_else(|| format!("{}/{}", model_slug(&self.model), self.name))
+        // The model is part of the key: open-apollo reports hw id 1 for every
+        // unit, so a Twin X and an x16D would otherwise share `hw1`.
+        let slug = model_slug(&self.model);
+        match self.hardware_key() {
+            Some(hw) => format!("{slug}/{hw}"),
+            None => format!("{slug}/{}", self.name),
+        }
     }
 
     /// Whether `wanted` (a config `serial`) names this unit: its serial,

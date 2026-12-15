@@ -102,14 +102,6 @@ struct Claims {
 static SHARED: LazyLock<Arc<Claims>> = LazyLock::new(|| Arc::new(Claims::default()));
 
 impl Claims {
-    /// Whether another live entry holds `key`.
-    fn held_by_other(&self, entry: &str, key: &str) -> bool {
-        self.held
-            .lock()
-            .iter()
-            .any(|(e, (k, alive))| e != entry && k == key && alive.upgrade().is_some())
-    }
-
     fn claim(&self, entry: &str, key: &str, alive: Weak<()>) {
         self.held
             .lock()
@@ -119,6 +111,27 @@ impl Claims {
 
     fn last(&self, entry: &str) -> Option<String> {
         self.sticky.lock().get(entry).cloned()
+    }
+
+    /// Pick a unit for `entry` among `candidates` (unit keys, in preference
+    /// order) and mark it held, in one step: entries connecting at the same
+    /// time must not both pick the same free unit. The unit it had last
+    /// wins if it is still free. The returned token holds the reservation
+    /// until the real claim replaces it; dropping it frees the unit.
+    fn reserve(&self, entry: &str, candidates: &[String]) -> Option<(String, Arc<()>)> {
+        let mut held = self.held.lock();
+        let free = |key: &String| {
+            !held
+                .iter()
+                .any(|(e, (k, alive))| e != entry && k == key && alive.upgrade().is_some())
+        };
+        let last = self.sticky.lock().get(entry).cloned();
+        let key = last
+            .filter(|l| candidates.contains(l) && free(l))
+            .or_else(|| candidates.iter().find(|k| free(k)).cloned())?;
+        let token = Arc::new(());
+        held.insert(entry.to_owned(), (key.clone(), Arc::downgrade(&token)));
+        Some((key, token))
     }
 }
 
@@ -176,7 +189,7 @@ impl ApolloFamily {
         &self,
         cfg: &DeviceConfig,
         found: &'a [Found],
-    ) -> Result<&'a Found, ConnectError> {
+    ) -> Result<(&'a Found, Option<Arc<()>>), ConnectError> {
         let online: Vec<&Found> = found.iter().filter(|f| f.unit.online).collect();
         if online.is_empty() {
             let offline: Vec<String> = found.iter().map(|f| f.unit.name.clone()).collect();
@@ -193,22 +206,20 @@ impl ApolloFamily {
             return online
                 .into_iter()
                 .find(|f| f.unit.matches(&cfg.serial))
+                .map(|f| (f, None))
                 .ok_or_else(|| {
                     ConnectError::NotFound(format!("no online Apollo matches '{}'", cfg.serial))
                 });
         }
-        let free: Vec<&Found> = online
-            .into_iter()
-            .filter(|f| !self.claims.held_by_other(&cfg.name, &f.unit.unit_key()))
-            .collect();
-        if let Some(last) = self.claims.last(&cfg.name)
-            && let Some(f) = free.iter().find(|f| f.unit.unit_key() == last)
-        {
-            return Ok(f);
-        }
-        free.first().copied().ok_or_else(|| {
+        let keys: Vec<String> = online.iter().map(|f| f.unit.unit_key()).collect();
+        let (key, token) = self.claims.reserve(&cfg.name, &keys).ok_or_else(|| {
             ConnectError::NotFound("every Apollo found is held by another device entry".to_owned())
-        })
+        })?;
+        let f = online
+            .into_iter()
+            .find(|f| f.unit.unit_key() == key)
+            .expect("reserved key comes from the online units");
+        Ok((f, Some(token)))
     }
 
     async fn connect_entry(
@@ -241,7 +252,8 @@ impl ApolloFamily {
                 "no UA Mixer Engine answered at {raw}"
             )));
         }
-        let chosen = self.choose(&cfg, &found)?;
+        // `_reservation` keeps the unit held while the adapter connects.
+        let (chosen, _reservation) = self.choose(&cfg, &found)?;
         let fallback = if cfg.serial.is_empty() {
             cfg.name.clone()
         } else {
