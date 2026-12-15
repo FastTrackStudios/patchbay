@@ -146,27 +146,50 @@ pub fn engine_blocking() -> Result<Arc<Engine>, String> {
 #[component]
 pub fn Home() -> Element {
     let generation = use_signal(|| 0_u64);
+    // Why the engine is not reachable yet, while this view keeps trying.
+    let mut waiting = use_signal(|| None::<String>);
     let started = use_resource(move || async move {
         // Read so that a new generation asks for the engine again.
         let _ = generation();
-        engine().await.map(EngineRef)
+        loop {
+            match engine().await {
+                Ok(engine) => {
+                    waiting.set(None);
+                    return EngineRef(engine);
+                }
+                // Offline (a join-only app whose engine service is down),
+                // or a start that failed: say why and try again, never
+                // giving up while the window is open.
+                Err(e) => {
+                    tracing::warn!(error = %e, "patchbay: the engine is not reachable; retrying");
+                    waiting.set(Some(e));
+                    futures_timer::Delay::new(RETRY).await;
+                }
+            }
+        }
     });
     let state = started.read().clone();
-    match state {
-        None => rsx! {
-            div { style: "padding: 24px;", "Starting Patchbay…" }
-        },
-        Some(Err(e)) => rsx! {
-            div { style: "padding: 24px; display: flex; flex-direction: column; gap: 8px;",
-                div { style: "font-weight: 600;", "Patchbay's engine did not start" }
-                div { "{e}" }
-            }
-        },
-        Some(Ok(engine)) => rsx! {
+    if let Some(engine) = state {
+        return rsx! {
             Linked { key: "{generation}", engine, generation }
-        },
+        };
+    }
+    let Some(e) = waiting() else {
+        return rsx! {
+            div { style: "padding: 24px;", "Starting Patchbay…" }
+        };
+    };
+    rsx! {
+        div { style: "padding: 24px; display: flex; flex-direction: column; gap: 8px;",
+            div { style: "font-weight: 600;", "Patchbay's engine is offline" }
+            div { "{e}" }
+            div { style: "opacity: 0.7;", "Trying again…" }
+        }
     }
 }
+
+/// How long [`Home`] waits before reaching an unreachable engine again.
+const RETRY: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// An engine as a prop: equal when it is the same engine.
 #[derive(Clone)]
