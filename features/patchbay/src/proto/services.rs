@@ -93,6 +93,7 @@ pub mod patchbay_service {
         HostsStatus, IconEntry, LatencyRule, ListenAddress, MeterLevel, NamedRoute,
         PermissionsStatus, RoutingPreset, ServiceAction, ServiceStatus, VirtualSink,
     };
+    use crate::proto::types::{InputBus, RouteEndpoint};
 
     #[architect::rpc]
     pub trait PatchbayService {
@@ -268,6 +269,88 @@ pub mod patchbay_service {
         /// (if present). Only nodes carrying `patchbay.virtual` are
         /// ever destroyed.
         async fn remove_virtual_sink(&self, name: String) -> Result<(), PatchbayError>;
+
+        // ── Input buses (fixed recording slots) ──────────────────────
+
+        /// The persisted input buses (whether or not currently live).
+        async fn input_buses(&self) -> Result<Vec<InputBus>, PatchbayError>;
+
+        /// Create an input bus (`channels` 1–64) and its live node. An
+        /// existing live node of the same name is adopted, never
+        /// duplicated. Fails if a bus of that name is already configured.
+        async fn add_input_bus(&self, bus: InputBus) -> Result<InputBus, PatchbayError>;
+
+        /// Forget an input bus: drop its config, its slot aliases, and
+        /// destroy its live node (only a node patchbay tagged as a bus).
+        async fn remove_input_bus(&self, name: String) -> Result<(), PatchbayError>;
+
+        /// Name slot `slot` (1-based); empty = make it a spare. Port
+        /// aliases on `input_AUXn` and `capture_AUXn` follow.
+        async fn name_bus_slot(
+            &self,
+            bus: String,
+            slot: u32,
+            name: String,
+        ) -> Result<InputBus, PatchbayError>;
+
+        /// Bind slot `slot` to an output port (`source.node` = node
+        /// label, `node.name` or alias; `source.port` = port name or
+        /// alias). An empty `source.port` unbinds and removes the live
+        /// link. A live node is stored by its stable label when that is
+        /// unambiguous, so a re-enumerated device lands in the same slot.
+        async fn bind_bus_slot(
+            &self,
+            bus: String,
+            slot: u32,
+            source: RouteEndpoint,
+        ) -> Result<InputBus, PatchbayError>;
+
+        /// Make slots `left`/`right` a stereo pair (`right == 0`
+        /// dissolves the pair `left` belongs to).
+        async fn set_bus_pair(
+            &self,
+            bus: String,
+            left: u32,
+            right: u32,
+        ) -> Result<InputBus, PatchbayError>;
+
+        /// Name the stereo pair starting at `left` once: `"OH"` names
+        /// the slots `"OH L"` / `"OH R"` (`"Vox 1 [DSP]"` →
+        /// `"Vox 1 L [DSP]"`). Empty clears both.
+        async fn name_bus_pair(
+            &self,
+            bus: String,
+            left: u32,
+            name: String,
+        ) -> Result<InputBus, PatchbayError>;
+
+        /// Bind the stereo pair at `left` to a source pair in one step:
+        /// `sources[0]` → left slot, `sources[1]` → right slot. Empty
+        /// ports unbind both.
+        async fn bind_bus_pair(
+            &self,
+            bus: String,
+            left: u32,
+            sources: Vec<RouteEndpoint>,
+        ) -> Result<InputBus, PatchbayError>;
+
+        /// Name slots from a REAPER `ChanMap`: DAW channel
+        /// `first_channel + slot - 1` names slot `slot`; `"N - "` is
+        /// stripped and `Spare` reads as empty. Stereo pairs are
+        /// inferred for adjacent L/R names not already paired. Empty
+        /// `bus` = every bus. Returns the number of slots named.
+        async fn import_bus_chanmap(&self, bus: String, path: String)
+        -> Result<u32, PatchbayError>;
+
+        /// Write every input bus as ONE REAPER `ChanMap` (each bus at its
+        /// `first_channel`, spares as `Spare`) to each of `paths`; empty
+        /// = `~/.fasttrackstudio/Reaper/ChanMaps/<host>-<N>` and, when
+        /// that directory exists, `~/.config/REAPER/ChanMaps/<host>-<N>`.
+        /// Refuses the host's default chanmap. Returns the paths written.
+        async fn export_bus_chanmap(
+            &self,
+            paths: Vec<String>,
+        ) -> Result<Vec<String>, PatchbayError>;
 
         // ── Saved canvas views ───────────────────────────────────────
 

@@ -18,6 +18,7 @@
 //! come back. Planners are also idempotent: run one against the graph
 //! its own commands produced and it returns an empty plan.
 
+pub(crate) mod buses;
 pub(crate) mod cycles;
 pub(crate) mod devices;
 pub(crate) mod pairing;

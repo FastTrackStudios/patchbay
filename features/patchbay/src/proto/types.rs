@@ -304,6 +304,185 @@ pub fn capture_source_name(sink_node_name: &str) -> String {
     format!("{sink_node_name}-src")
 }
 
+// ─── Input buses (fixed recording slots) ────────────────────────────────
+
+/// Most channels one input bus may have. `PipeWire` 1.6 refuses a single
+/// null-audio adapter past ~76 channels; 64 leaves headroom and is what
+/// a REAPER input bank expects.
+pub const INPUT_BUS_MAX_CHANNELS: u32 = 64;
+
+/// A patchbay-owned bank of fixed recording slots: one
+/// `support.null-audio-sink` node of class `Audio/Source/Virtual`.
+///
+/// Sources link into its `input_AUXn` ports and the DAW records its
+/// `capture_AUXn` ports, in the same graph cycle (no loopback, no
+/// buffering). The DAW's input numbering therefore never changes when
+/// interfaces come and go: patchbay moves the wiring, not the slots.
+///
+/// The node lingers, so it survives patchbay exiting or crashing; on
+/// start patchbay adopts the live node instead of creating another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Facet)]
+pub struct InputBus {
+    /// Display name ("Studio Inputs"); the node name is derived
+    /// ([`input_bus_node_name`]).
+    pub name: String,
+    /// Channel count, `1..=`[`INPUT_BUS_MAX_CHANNELS`].
+    pub channels: u32,
+    /// The DAW input number of slot 1 (1 for the first bank, 65 for a
+    /// second 64-channel bank). Slot names are shown and exported as
+    /// `"<first_channel + slot - 1> - <name>"`. 0 reads as 1.
+    #[serde(default)]
+    #[facet(default)]
+    pub first_channel: u32,
+    /// Named or bound slots; slots not listed are empty spares.
+    #[serde(default)]
+    #[facet(default)]
+    pub slots: Vec<BusSlot>,
+    /// Stereo pairs: two slots that are one stereo unit, named once
+    /// ("OH" → "OH L" / "OH R"), bound in one step (L→L, R→R) and shown
+    /// together. A slot belongs to at most one pair.
+    #[serde(default)]
+    #[facet(default)]
+    pub pairs: Vec<SlotPair>,
+}
+
+impl InputBus {
+    /// The DAW input number of slot 1.
+    #[must_use]
+    pub fn first(&self) -> u32 {
+        self.first_channel.max(1)
+    }
+
+    /// The slot record for `slot` (1-based), if any.
+    #[must_use]
+    pub fn slot(&self, slot: u32) -> Option<&BusSlot> {
+        self.slots.iter().find(|s| s.slot == slot)
+    }
+
+    /// The name of `slot`, empty for a spare.
+    #[must_use]
+    pub fn slot_name(&self, slot: u32) -> &str {
+        self.slot(slot).map_or("", |s| s.name.as_str())
+    }
+
+    /// The pair `slot` belongs to (as left or right), if any.
+    #[must_use]
+    pub fn pair_of(&self, slot: u32) -> Option<SlotPair> {
+        self.pairs
+            .iter()
+            .copied()
+            .find(|p| p.left == slot || p.right == slot)
+    }
+}
+
+/// A stereo pair of slots on one [`InputBus`]: `(left, right)`, 1-based.
+///
+/// Deliberately just two slot numbers, so a bus pair binds to any
+/// source pair (two ports) — including a device's own stereo link.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Facet)]
+pub struct SlotPair {
+    pub left: u32,
+    pub right: u32,
+}
+
+/// Split trailing bracket tags off a signal name:
+/// `"Vox 1 L [DSP]"` → `("Vox 1 L", " [DSP]")`.
+fn split_tags(name: &str) -> (&str, &str) {
+    let full = name.trim_end();
+    let mut head = full;
+    while head.ends_with(']') {
+        match head.rfind(" [").and_then(|i| head.get(..i)) {
+            Some(h) => head = h.trim_end(),
+            None => break,
+        }
+    }
+    let tail = full.get(head.len()..).unwrap_or_default();
+    (head, tail)
+}
+
+/// The two slot names of a stereo pair named `base`:
+/// `"Vox 1 [DSP]"` → `("Vox 1 L [DSP]", "Vox 1 R [DSP]")`.
+#[must_use]
+pub fn stereo_names(base: &str) -> (String, String) {
+    let (head, tail) = split_tags(base.trim());
+    (format!("{head} L{tail}"), format!("{head} R{tail}"))
+}
+
+/// If `left`/`right` are the two halves of one stereo signal ("OH L" /
+/// "OH R", "Vox 1 L [DSP]" / "Vox 1 R [DSP]"), the pair's base name
+/// ("OH", "Vox 1 [DSP]").
+#[must_use]
+pub fn stereo_base(left: &str, right: &str) -> Option<String> {
+    let (lh, lt) = split_tags(left.trim());
+    let (rh, rt) = split_tags(right.trim());
+    let lb = lh.strip_suffix(" L")?;
+    let rb = rh.strip_suffix(" R")?;
+    (lb == rb && lt == rt && !lb.trim().is_empty()).then(|| format!("{lb}{lt}"))
+}
+
+/// Infer stereo pairs from adjacent slot names ending in L / R.
+#[must_use]
+pub fn infer_pairs(bus: &InputBus) -> Vec<SlotPair> {
+    let mut out = Vec::new();
+    let mut slot = 1_u32;
+    while slot < bus.channels {
+        let right = slot.saturating_add(1);
+        if stereo_base(bus.slot_name(slot), bus.slot_name(right)).is_some() {
+            out.push(SlotPair { left: slot, right });
+            slot = right.saturating_add(1);
+        } else {
+            slot = right;
+        }
+    }
+    out
+}
+
+/// One slot of an [`InputBus`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Facet)]
+pub struct BusSlot {
+    /// 1-based slot number within the bus.
+    pub slot: u32,
+    /// The signal recorded here ("Guitar 1 DI"); empty = a spare.
+    #[serde(default)]
+    #[facet(default)]
+    pub name: String,
+    /// The output port feeding this slot, addressed like a named route
+    /// (node by label / `node.name` / alias, port by raw name or alias);
+    /// both empty = unbound. Re-linked whenever both ends are live.
+    #[serde(default)]
+    #[facet(default)]
+    pub source: RouteEndpoint,
+}
+
+impl BusSlot {
+    /// Whether the slot has a source binding.
+    #[must_use]
+    pub fn is_bound(&self) -> bool {
+        !self.source.port.trim().is_empty()
+    }
+}
+
+/// Node name for an input bus ("Studio Inputs" → `patchbay.input.studio_inputs`).
+///
+/// A separate namespace from [`sink_node_name`] so a bus and a virtual
+/// sink of the same display name never collide.
+#[must_use]
+pub fn input_bus_node_name(display: &str) -> String {
+    format!("patchbay.input.{}", slug(display))
+}
+
+/// The bus port a source links into, for 1-based `slot`.
+#[must_use]
+pub fn input_bus_in_port(slot: u32) -> String {
+    format!("input_AUX{}", slot.saturating_sub(1))
+}
+
+/// The bus port the DAW records, for 1-based `slot`.
+#[must_use]
+pub fn input_bus_out_port(slot: u32) -> String {
+    format!("capture_AUX{}", slot.saturating_sub(1))
+}
+
 // ─── Port-name numbering ────────────────────────────────────────────────
 
 /// Split a port name into its non-numeric prefix and trailing channel
@@ -340,7 +519,13 @@ pub fn channel_of_port(port_name: &str) -> Option<u32> {
 /// shared by the engine (creation) and UIs (live-state matching).
 #[must_use]
 pub fn sink_node_name(display: &str) -> String {
-    let slug: String = display
+    format!("patchbay.{}", slug(display))
+}
+
+/// `"Stems Bus"` → `stems_bus`: lowercase ASCII alphanumerics, every
+/// other char `_`.
+fn slug(display: &str) -> String {
+    display
         .trim()
         .chars()
         .map(|c| {
@@ -350,8 +535,7 @@ pub fn sink_node_name(display: &str) -> String {
                 '_'
             }
         })
-        .collect();
-    format!("patchbay.{slug}")
+        .collect()
 }
 
 // ─── Metering ───────────────────────────────────────────────────────────
@@ -672,4 +856,64 @@ pub struct ListenAddress {
     #[serde(default)]
     #[facet(default)]
     pub web_note: String,
+}
+
+#[cfg(test)]
+mod stereo_pairs {
+    use super::*;
+
+    #[test]
+    fn recognises_l_r_halves_with_and_without_tags() {
+        assert_eq!(stereo_base("OH L", "OH R").as_deref(), Some("OH"));
+        assert_eq!(
+            stereo_base("Vox 1 L [DSP]", "Vox 1 R [DSP]").as_deref(),
+            Some("Vox 1 [DSP]")
+        );
+        assert_eq!(stereo_base("OH R", "OH L"), None);
+        assert_eq!(stereo_base("Guitar 1 L", "Guitar 2 R"), None);
+        assert_eq!(stereo_base("Vox 1 L [DSP]", "Vox 1 R"), None);
+        assert_eq!(stereo_base(" L", " R"), None);
+    }
+
+    #[test]
+    fn naming_a_pair_once_names_both_halves() {
+        assert_eq!(stereo_names("OH"), ("OH L".to_owned(), "OH R".to_owned()));
+        assert_eq!(
+            stereo_names("Vox 1 [DSP]"),
+            ("Vox 1 L [DSP]".to_owned(), "Vox 1 R [DSP]".to_owned())
+        );
+        let (l, r) = stereo_names("Vox 9 [Engineer] [DSP]");
+        assert_eq!(l, "Vox 9 L [Engineer] [DSP]");
+        assert_eq!(
+            stereo_base(&l, &r).as_deref(),
+            Some("Vox 9 [Engineer] [DSP]")
+        );
+    }
+
+    #[test]
+    fn infers_adjacent_pairs_only() {
+        let names = ["OH L", "OH R", "Bass DI", "Keys L", "Keys R", "Odd L"];
+        let bus = InputBus {
+            name: "B".to_owned(),
+            channels: 8,
+            first_channel: 1,
+            slots: names
+                .iter()
+                .zip(1..)
+                .map(|(n, slot)| BusSlot {
+                    slot,
+                    name: (*n).to_owned(),
+                    ..BusSlot::default()
+                })
+                .collect(),
+            pairs: Vec::new(),
+        };
+        assert_eq!(
+            infer_pairs(&bus),
+            vec![
+                SlotPair { left: 1, right: 2 },
+                SlotPair { left: 4, right: 5 }
+            ]
+        );
+    }
 }

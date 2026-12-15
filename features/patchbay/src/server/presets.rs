@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use crate::proto::{
     AliasEntry, CanvasView, ColorEntry, DanteDeviceConfig, DeviceConfig, DeviceSettingSnapshot,
-    MixConfig, NamedRoute, PresetLink, RoutingPreset, VirtualSink,
+    InputBus, MixConfig, NamedRoute, PresetLink, RoutingPreset, VirtualSink,
 };
 use facet::Facet;
 use parking_lot::Mutex;
@@ -40,6 +40,10 @@ struct FileFormat {
     #[serde(default)]
     #[facet(default)]
     virtual_sinks: Vec<VirtualSink>,
+    /// Input buses: fixed recording slots (`patchbay.input.*` nodes).
+    #[serde(default)]
+    #[facet(default)]
+    input_buses: Vec<InputBus>,
     #[serde(default)]
     #[facet(default)]
     views: Vec<CanvasView>,
@@ -350,6 +354,31 @@ impl PresetStore {
         removed
     }
 
+    pub fn input_buses(&self) -> Vec<InputBus> {
+        self.data.lock().input_buses.clone()
+    }
+
+    /// Upsert a bus and apply its port aliases — ONE persist, so the
+    /// config never holds a bus whose slot names disagree with its
+    /// aliases.
+    pub fn put_input_bus(&self, bus: InputBus, aliases: Vec<(String, String)>) {
+        let mut data = self.data.lock();
+        upsert_by(&mut data.input_buses, |b| b.name.clone(), bus);
+        apply_aliases(&mut data.aliases, aliases);
+        self.persist(&data);
+    }
+
+    /// Remove a bus and clear the aliases given; false if no such bus.
+    pub fn remove_input_bus(&self, name: &str, aliases: Vec<(String, String)>) -> bool {
+        let mut data = self.data.lock();
+        if !remove_where(&mut data.input_buses, |b| b.name == name) {
+            return false;
+        }
+        apply_aliases(&mut data.aliases, aliases);
+        self.persist(&data);
+        true
+    }
+
     /// Does this alias target already have a value? (Used by the
     /// non-destructive auto chanmap import.)
     pub fn has_alias(&self, target: &str) -> bool {
@@ -530,23 +559,28 @@ impl PresetStore {
     /// file 128 times.
     pub fn set_aliases<I: IntoIterator<Item = (String, String)>>(&self, entries: I) {
         let mut data = self.data.lock();
-        let mut touched = false;
-        for (target, alias) in entries {
-            touched = true;
-            if alias.is_empty() {
-                remove_where(&mut data.aliases, |a| a.target == target);
-            } else {
-                upsert_by(
-                    &mut data.aliases,
-                    |a| a.target.clone(),
-                    AliasEntry { target, alias },
-                );
-            }
-        }
-        if touched {
+        if apply_aliases(&mut data.aliases, entries) {
             self.persist(&data);
         }
     }
+}
+
+/// Upsert (or, for an empty alias, clear) each entry. True if any entry
+/// was given.
+fn apply_aliases<I: IntoIterator<Item = (String, String)>>(
+    list: &mut Vec<AliasEntry>,
+    entries: I,
+) -> bool {
+    let mut touched = false;
+    for (target, alias) in entries {
+        touched = true;
+        if alias.is_empty() {
+            remove_where(list, |a| a.target == target);
+        } else {
+            upsert_by(list, |a| a.target.clone(), AliasEntry { target, alias });
+        }
+    }
+    touched
 }
 
 #[cfg(test)]
@@ -698,6 +732,20 @@ mod styx_roundtrip {
                 name: "Stems".into(),
                 channels: 8,
                 capturable: true,
+            }],
+            input_buses: vec![InputBus {
+                name: "Studio Processed".into(),
+                channels: 64,
+                first_channel: 65,
+                slots: vec![crate::proto::BusSlot {
+                    slot: 3,
+                    name: "Vox 1 L [DSP]".into(),
+                    source: crate::proto::RouteEndpoint {
+                        node: "Galaxy 32".into(),
+                        port: "capture_AUX2".into(),
+                    },
+                }],
+                pairs: vec![crate::proto::SlotPair { left: 3, right: 4 }],
             }],
             views: vec![CanvasView {
                 name: "Broadcast".into(),

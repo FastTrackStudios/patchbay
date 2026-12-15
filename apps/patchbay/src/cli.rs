@@ -7,6 +7,7 @@
 // accept node/port ALIASES everywhere, so "connect the Guitar channel
 // into REAPER in 3" works without knowing `capture_23`.
 
+mod cli_bus;
 mod cli_device;
 mod cli_mix;
 
@@ -96,6 +97,12 @@ enum Cmd {
     Route {
         #[command(subcommand)]
         cmd: RouteCmd,
+    },
+    /// Input buses: fixed 1–64 channel recording slots the DAW records
+    /// from, while patchbay links physical channels into them.
+    Bus {
+        #[command(subcommand)]
+        cmd: cli_bus::BusCmd,
     },
     /// Alias a node's ports from a REAPER `ChanMap` file (channel names
     /// → port aliases). Empty path = the host's default chanmap.
@@ -276,7 +283,7 @@ enum RouteCmd {
 
 /// Parse `Node:Port` (or bare `Port`) into a route endpoint. Splits on
 /// the FIRST colon — node names and port aliases don't contain colons.
-fn parse_endpoint(s: &str) -> RouteEndpoint {
+pub(crate) fn parse_endpoint(s: &str) -> RouteEndpoint {
     match s.split_once(':') {
         Some((node, port)) => RouteEndpoint {
             node: node.trim().to_string(),
@@ -676,6 +683,9 @@ async fn main() -> eyre::Result<()> {
                 );
                 println!("use `patchbay nodes`, `patchbay ports <node>`, or `patchbay links`");
             }
+        }
+        Cmd::Bus { cmd } => {
+            Box::pin(cli_bus::run(&c, cmd, cli.json)).await?;
         }
         Cmd::Mix { cmd } => {
             Box::pin(cli_mix::run(&c, cmd, cli.json)).await?;
