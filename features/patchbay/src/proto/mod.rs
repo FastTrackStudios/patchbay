@@ -10,12 +10,14 @@
 
 mod devices;
 mod mixes;
+mod naming;
 mod types;
 
 pub mod services;
 
 pub use devices::*;
 pub use mixes::*;
+pub use naming::*;
 pub use services::{
     PatchbayError, PatchbayService, PatchbayServiceClient, PatchbayServiceDispatcher,
     PatchbayServiceLayer, patchbay_service_layer, patchbay_service_service_descriptor,

@@ -87,6 +87,7 @@ pub mod patchbay_service {
         AggregateView, AppMeter, HostOverview, HostTargets, MixConfig, MixMeters, MixView,
         VirtualDeviceView, VirtualDevicesStatus,
     };
+    use crate::proto::naming::{ChannelNameEntry, DevicePortNames};
     use crate::proto::types::{
         AliasEntry, AppStream, ApplyReport, CanvasView, ClockDefaults, ClockInfo, ColorEntry,
         DanteDevice, DanteDeviceConfig, DanteStatus, EngineInfo, GraphEvent, GraphSnapshot,
@@ -174,6 +175,9 @@ pub mod patchbay_service {
 
         // ── Aliases (pretty names) ───────────────────────────────────
 
+        /// Every alias in effect: the user's own, then the names derived
+        /// from the devices' routing (`port_names`) for every port the
+        /// user has not named. A user alias always wins.
         async fn aliases(&self) -> Result<Vec<AliasEntry>, PatchbayError>;
 
         /// Set a display alias for `"node.name"` or `"node.name:port.name"`.
@@ -560,6 +564,37 @@ pub mod patchbay_service {
             dry_run: bool,
             allow_disruptive: bool,
         ) -> Result<DeviceRestoreReport, PatchbayError>;
+
+        // ── Derived port names ───────────────────────────────────────
+
+        /// What each channel of an interface's host node carries, derived
+        /// from the device's live routing, and the ports it landed on.
+        /// `device` is any device addressing; empty = every device.
+        async fn port_names(&self, device: String) -> Result<Vec<DevicePortNames>, PatchbayError>;
+
+        /// Re-derive now (it also follows every routing/name change on its
+        /// own). `import` first adds the vendor's channel names the config
+        /// lacks (never overwrites one). Returns how many devices derived.
+        async fn refresh_port_names(
+            &self,
+            device: String,
+            import: bool,
+        ) -> Result<u32, PatchbayError>;
+
+        /// Patchbay's own name for a device-side channel (`ADAT_IN0:1`,
+        /// 1-based), which derived names use; empty clears it.
+        async fn set_channel_name(
+            &self,
+            device: String,
+            channel: String,
+            name: String,
+        ) -> Result<(), PatchbayError>;
+
+        /// Patchbay's channel names for `device`.
+        async fn channel_names(
+            &self,
+            device: String,
+        ) -> Result<Vec<ChannelNameEntry>, PatchbayError>;
 
         // ── Network ──────────────────────────────────────────────────
 

@@ -67,6 +67,11 @@ struct FileFormat {
     #[serde(default)]
     #[facet(default)]
     network: NetworkConfig,
+    /// Device-side channel names patchbay owns (`ADAT_IN0:1` → `Evo DI
+    /// 1`), per device entry: what derived port names call a source.
+    #[serde(default)]
+    #[facet(default)]
+    channel_names: Vec<crate::proto::ChannelNameEntry>,
 }
 
 /// Listening address for the RPC + browser remote.
@@ -519,6 +524,66 @@ impl PresetStore {
         removed
     }
 
+    /// `device`'s channel names, `<GROUP>:<n>` → name.
+    pub fn channel_names(&self, device: &str) -> std::collections::BTreeMap<String, String> {
+        self.data
+            .lock()
+            .channel_names
+            .iter()
+            .filter(|e| e.device == device)
+            .map(|e| (e.channel.clone(), e.name.clone()))
+            .collect()
+    }
+
+    /// Bulk upsert of `device`'s channel names, ONE persist; an empty
+    /// name clears the entry. With `only_missing`, a channel that already
+    /// has a name keeps it (an import never overwrites the user's
+    /// renames). Returns how many entries changed.
+    pub fn set_channel_names<I: IntoIterator<Item = (String, String)>>(
+        &self,
+        device: &str,
+        entries: I,
+        only_missing: bool,
+    ) -> u32 {
+        let mut data = self.data.lock();
+        let mut changed = 0_u32;
+        for (channel, name) in entries {
+            let existing = data
+                .channel_names
+                .iter()
+                .find(|e| e.device == device && e.channel == channel)
+                .map(|e| e.name.clone());
+            if only_missing && existing.is_some() {
+                continue;
+            }
+            if name.is_empty() {
+                if remove_where(&mut data.channel_names, |e| {
+                    e.device == device && e.channel == channel
+                }) {
+                    changed = changed.saturating_add(1);
+                }
+                continue;
+            }
+            if existing.as_deref() == Some(name.as_str()) {
+                continue;
+            }
+            upsert_by(
+                &mut data.channel_names,
+                |e| (e.device.clone(), e.channel.clone()),
+                crate::proto::ChannelNameEntry {
+                    device: device.to_owned(),
+                    channel,
+                    name,
+                },
+            );
+            changed = changed.saturating_add(1);
+        }
+        if changed > 0 {
+            self.persist(&data);
+        }
+        changed
+    }
+
     /// Empty alias clears the entry.
     pub fn set_alias(&self, target: String, alias: String) {
         self.set_aliases(std::iter::once((target, alias)));
@@ -641,6 +706,40 @@ mod persistence {
     }
 
     #[test]
+    fn channel_names_import_never_overwrites_a_rename() {
+        let dir = tmpdir();
+        let store = PresetStore::open_at(dir.join("patchbay.styx"));
+        let imported = store.set_channel_names(
+            "galaxy32",
+            [
+                ("ADAT_IN0:1".to_owned(), "Evo DI 1".to_owned()),
+                ("ADAT_IN0:3".to_owned(), "Sphere L".to_owned()),
+            ],
+            true,
+        );
+        assert_eq!(imported, 2);
+        store.set_channel_names(
+            "galaxy32",
+            [("ADAT_IN0:1".to_owned(), "Bass DI".to_owned())],
+            false,
+        );
+        let again = store.set_channel_names(
+            "galaxy32",
+            [("ADAT_IN0:1".to_owned(), "Evo DI 1".to_owned())],
+            true,
+        );
+        assert_eq!(again, 0, "an import keeps the user's rename");
+        let reread = PresetStore::open_at(dir.join("patchbay.styx"));
+        let names = reread.channel_names("galaxy32");
+        assert_eq!(names.get("ADAT_IN0:1").map(String::as_str), Some("Bass DI"));
+        assert_eq!(
+            names.get("ADAT_IN0:3").map(String::as_str),
+            Some("Sphere L")
+        );
+        assert!(reread.channel_names("apollo").is_empty());
+    }
+
+    #[test]
     fn empty_alias_clears_the_entry() {
         let path = tmpdir().join("clear.styx");
         let store = store_at(path);
@@ -671,6 +770,7 @@ mod styx_roundtrip {
     fn full_config_survives_styx_roundtrip() {
         let original = FileFormat {
             network: NetworkConfig::default(),
+            channel_names: Vec::new(),
             presets: vec![RoutingPreset {
                 name: "FOH".into(),
                 description: "front of house".into(),

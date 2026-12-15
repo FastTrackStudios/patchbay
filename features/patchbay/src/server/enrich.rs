@@ -136,6 +136,17 @@ fn merge_props(node: &mut PwNode, props: &Value) -> bool {
             .unwrap_or_default();
         fill(&mut node.label, label);
     }
+    let card = {
+        let id = get("alsa.id");
+        if id.is_empty() {
+            crate::naming::card_of_object_path(&get("object.path"))
+                .unwrap_or_default()
+                .to_owned()
+        } else {
+            id
+        }
+    };
+    fill(&mut node.alsa_card, card);
     if get("patchbay.virtual") == "1" && !node.virtual_sink {
         node.virtual_sink = true;
         changed = true;

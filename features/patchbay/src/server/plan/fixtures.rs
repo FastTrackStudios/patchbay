@@ -22,6 +22,7 @@ pub(crate) fn node(id: u32, name: &str) -> PwNode {
         group: String::new(),
         virtual_sink: false,
         state: NodeState::Running,
+        alsa_card: String::new(),
     }
 }
 

@@ -446,6 +446,15 @@ mod linux {
             // Registry globals don't carry live state — filled by the
             // pw-dump state poller (see crate::server::enrich).
             state: crate::proto::NodeState::Unknown,
+            alsa_card: props
+                .get("alsa.id")
+                .or_else(|| {
+                    props
+                        .get("object.path")
+                        .and_then(crate::naming::card_of_object_path)
+                })
+                .unwrap_or_default()
+                .to_string(),
         }
     }
 

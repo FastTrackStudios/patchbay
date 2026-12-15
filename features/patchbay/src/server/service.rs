@@ -18,6 +18,7 @@ use crate::proto::{
 };
 use parking_lot::{Mutex, RwLock};
 
+use crate::server::devices::naming::PortNaming;
 use crate::server::engine::{self, Command, EngineHandle};
 use crate::server::meters::Taps;
 use crate::server::plan;
@@ -45,6 +46,9 @@ struct Inner {
     engine: EngineHandle,
     events_hub: architect::PubSub<GraphEvent>,
     presets: Arc<PresetStore>,
+    /// Derived port names (filled by the device hub, read by aliases and
+    /// route planning).
+    naming: Arc<PortNaming>,
     dante: crate::server::dante_net::DanteEndpoints,
     icons: crate::server::icons::IconCache,
     /// Live meter taps. Empty until a client asks for metering — each
@@ -82,6 +86,7 @@ impl PatchbayBackend {
     pub fn new() -> Self {
         let store = Arc::new(RwLock::new(GraphStore::default()));
         let presets = Arc::new(PresetStore::open());
+        let naming = Arc::new(PortNaming::default());
         let (events_tx, events_rx) = mpsc::channel::<GraphEvent>();
         let poll_tx = events_tx.clone();
         let enrich_tx = events_tx.clone();
@@ -119,11 +124,14 @@ impl PatchbayBackend {
         {
             let store = store.clone();
             let presets = presets.clone();
+            let naming = naming.clone();
             let engine = engine.clone();
             let spawned = std::thread::Builder::new()
                 .name("patchbay-events".into())
                 .spawn(move || {
-                    event_pump(&store, &presets, &engine, &events_rx, &pump, &enrich_tx);
+                    event_pump(
+                        &store, &presets, &naming, &engine, &events_rx, &pump, &enrich_tx,
+                    );
                 });
             if let Err(e) = spawned {
                 // This one IS fatal in practice — with no pump the graph
@@ -152,7 +160,8 @@ impl PatchbayBackend {
         ) {
             tracing::warn!(%warning, "patchbay: device family without views, or views without a family");
         }
-        let devices = crate::server::devices::DeviceHub::start(presets.clone(), &families);
+        let devices =
+            crate::server::devices::DeviceHub::start(presets.clone(), &families, naming.clone());
         let mixes = crate::server::mixes::MixHub::new(presets.clone());
         mixes.start();
 
@@ -165,6 +174,7 @@ impl PatchbayBackend {
                 families,
                 mixes,
                 presets,
+                naming,
                 dante: crate::server::dante_net::DanteEndpoints::default(),
                 icons: crate::server::icons::IconCache::default(),
                 meters: Mutex::new(Taps::default()),
@@ -319,12 +329,34 @@ fn execute(engine: &EngineHandle, commands: Vec<Command>) -> (u32, u32) {
 }
 
 /// `target → alias` for planning.
-fn alias_map(presets: &PresetStore) -> HashMap<String, String> {
-    presets
-        .aliases()
+fn alias_map(
+    presets: &PresetStore,
+    naming: &PortNaming,
+    store: &GraphStore,
+) -> HashMap<String, String> {
+    effective_aliases(presets, naming, store)
         .into_iter()
         .map(|a| (a.target, a.alias))
         .collect()
+}
+
+/// Every alias in effect: the user's, then each derived port name
+/// ([`PortNaming`]) for a port the user has not named.
+fn effective_aliases(
+    presets: &PresetStore,
+    naming: &PortNaming,
+    store: &GraphStore,
+) -> Vec<AliasEntry> {
+    let mut out = presets.aliases();
+    let user: HashSet<String> = out.iter().map(|a| a.target.clone()).collect();
+    out.extend(
+        naming
+            .aliases(store)
+            .into_iter()
+            .filter(|(target, _)| !user.contains(target))
+            .map(|(target, alias)| AliasEntry { target, alias }),
+    );
+    out
 }
 
 // ── Settle actions ──────────────────────────────────────────────────
@@ -369,14 +401,18 @@ fn ensure_virtual_sinks(
 fn apply_named_routes(
     store: &RwLock<GraphStore>,
     presets: &PresetStore,
+    naming: &PortNaming,
     engine: &EngineHandle,
 ) -> u32 {
     let routes = presets.routes();
     if routes.is_empty() {
         return 0;
     }
-    let aliases = alias_map(presets);
-    let planned = plan::routes::plan(&store.read(), &routes, &aliases);
+    let planned = {
+        let graph = store.read();
+        let aliases = alias_map(presets, naming, &graph);
+        plan::routes::plan(&graph, &routes, &aliases)
+    };
 
     tel::set(
         tel::ROUTES_CONSIDERED,
@@ -451,6 +487,7 @@ const CHANMAP_AUTO_IMPORT: &[&str] = &["REAPER"];
 fn event_pump(
     store: &Arc<RwLock<GraphStore>>,
     presets: &Arc<PresetStore>,
+    naming: &PortNaming,
     engine: &EngineHandle,
     events_rx: &mpsc::Receiver<GraphEvent>,
     pump: &architect::PubSub<GraphEvent>,
@@ -493,7 +530,7 @@ fn event_pump(
         if let Some(burst) = settle.take_settled(std::time::Instant::now()) {
             on_settled(
                 store,
-                presets,
+                (presets, naming),
                 engine,
                 enrich_tx,
                 burst,
@@ -513,7 +550,7 @@ fn event_pump(
 /// log.
 fn on_settled(
     store: &Arc<RwLock<GraphStore>>,
-    presets: &Arc<PresetStore>,
+    (presets, naming): (&Arc<PresetStore>, &PortNaming),
     engine: &EngineHandle,
     enrich_tx: &mpsc::Sender<GraphEvent>,
     burst: Burst,
@@ -547,7 +584,7 @@ fn on_settled(
     }
 
     let sinks = ensure_virtual_sinks(store, presets, engine);
-    let links = apply_named_routes(store, presets, engine);
+    let links = apply_named_routes(store, presets, naming, engine);
 
     let mut aliases = 0_u32;
     for name in CHANMAP_AUTO_IMPORT {
@@ -774,7 +811,12 @@ impl PatchbayService for PatchbayBackend {
             this.inner.presets.set_route(route);
             // Apply immediately so a just-added route wires up now if
             // both ends are already present.
-            apply_named_routes(&this.inner.store, &this.inner.presets, &this.inner.engine);
+            apply_named_routes(
+                &this.inner.store,
+                &this.inner.presets,
+                &this.inner.naming,
+                &this.inner.engine,
+            );
         })
         .await
     }
@@ -792,12 +834,17 @@ impl PatchbayService for PatchbayBackend {
         Ok(apply_named_routes(
             &self.inner.store,
             &self.inner.presets,
+            &self.inner.naming,
             &self.inner.engine,
         ))
     }
 
     async fn aliases(&self) -> Result<Vec<AliasEntry>, PatchbayError> {
-        Ok(self.inner.presets.aliases())
+        Ok(effective_aliases(
+            &self.inner.presets,
+            &self.inner.naming,
+            &self.inner.store.read(),
+        ))
     }
 
     async fn set_alias(&self, target: String, alias: String) -> Result<(), PatchbayError> {
@@ -1534,5 +1581,130 @@ impl PatchbayService for PatchbayBackend {
             .devices
             .restore(&name, &only, dry_run, allow_disruptive)
             .await
+    }
+
+    async fn port_names(
+        &self,
+        device: String,
+    ) -> Result<Vec<crate::proto::DevicePortNames>, PatchbayError> {
+        let name = if device.trim().is_empty() {
+            String::new()
+        } else {
+            self.inner.devices.device_name(&device)?
+        };
+        let user: HashMap<String, String> = self
+            .inner
+            .presets
+            .aliases()
+            .into_iter()
+            .map(|a| (a.target, a.alias))
+            .collect();
+        Ok(self
+            .inner
+            .naming
+            .views(&name, &self.inner.store.read(), &user))
+    }
+
+    async fn refresh_port_names(&self, device: String, import: bool) -> Result<u32, PatchbayError> {
+        self.inner
+            .devices
+            .refresh_port_names(device.trim(), import)
+            .await
+    }
+
+    async fn set_channel_name(
+        &self,
+        device: String,
+        channel: String,
+        name: String,
+    ) -> Result<(), PatchbayError> {
+        self.inner
+            .devices
+            .set_channel_name(&device, channel, name)
+            .await
+    }
+
+    async fn channel_names(
+        &self,
+        device: String,
+    ) -> Result<Vec<crate::proto::ChannelNameEntry>, PatchbayError> {
+        let name = self.inner.devices.device_name(&device)?;
+        Ok(self
+            .inner
+            .presets
+            .channel_names(&name)
+            .into_iter()
+            .map(|(channel, n)| crate::proto::ChannelNameEntry {
+                device: name.clone(),
+                channel,
+                name: n,
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod derived_alias_tests {
+    use super::*;
+    use crate::naming::{Carried, ChannelSpec, build_side};
+    use crate::proto::{DerivedNames, DeviceConfig, PortDirection, PortSide};
+    use crate::server::plan::fixtures::{node, port, store_with};
+
+    #[test]
+    fn a_user_alias_wins_over_a_derived_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "patchbay-derived-alias-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).ok();
+        let path = dir.join("patchbay.styx");
+        drop(std::fs::remove_file(&path));
+        let presets = PresetStore::open_at(path);
+        let mut n = node(1, "alsa_input.pci-0000_6f_00.0.multichannel-input");
+        n.alsa_card = "Galaxy32".into();
+        let store = store_with(
+            &[n],
+            &[
+                port(10, 1, "capture_AUX0", PortDirection::Output),
+                port(11, 1, "capture_AUX1", PortDirection::Output),
+            ],
+            &[],
+        );
+        let naming = PortNaming::default();
+        naming.record(
+            &DeviceConfig::new("galaxy32", "antelope-galaxy32"),
+            "g",
+            Ok(DerivedNames {
+                card: "Galaxy32".into(),
+                sides: vec![build_side(
+                    PortSide::Capture,
+                    "DAW In",
+                    (0..2)
+                        .map(|ch| ChannelSpec {
+                            channel: ch,
+                            carries: Some(Carried::new(format!("Line In {}", ch + 1), "")),
+                        })
+                        .collect(),
+                )],
+            }),
+        );
+        let target = "alsa_input.pci-0000_6f_00.0.multichannel-input:capture_AUX0";
+        presets.set_alias(target.to_owned(), "Kick".to_owned());
+        let all = alias_map(&presets, &naming, &store);
+        assert_eq!(all.get(target).map(String::as_str), Some("Kick"));
+        assert_eq!(
+            all.get("alsa_input.pci-0000_6f_00.0.multichannel-input:capture_AUX1")
+                .map(String::as_str),
+            Some("DAW In 2 · Line In 2")
+        );
+        // Derived names never reach the user's own alias list.
+        assert!(
+            !presets
+                .aliases()
+                .iter()
+                .any(|a| a.target.ends_with("capture_AUX1")),
+            "a fresh config's seeded aliases only, plus the user's one"
+        );
     }
 }
