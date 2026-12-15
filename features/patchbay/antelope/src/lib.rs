@@ -63,6 +63,8 @@ pub use galaxy32::adapter::Galaxy32Adapter;
 #[cfg(feature = "server")]
 pub use galaxy32::afx::{AfxCatalog, AfxEffect, AfxField, AfxFieldType};
 #[cfg(feature = "server")]
+pub use galaxy32::naming::GalaxyNamer;
+#[cfg(feature = "server")]
 pub use galaxy32::ops::{
     AfxAvailability, AfxSlot, DeviceState, Galaxy32, MixerStrip, MonitorState, MonitorToggle,
     ReverbConfig, RouteSlot, RoutingPage, TrimConfig, TrimLevel, afx_order_call, mixer_call,

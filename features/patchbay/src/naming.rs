@@ -163,13 +163,23 @@ fn clean_base(base: &str) -> Option<String> {
 }
 
 /// What a pair of names reads as one thing: the shared base of an L/R
-/// pair, the one name when both match or one is empty, else `a / b`.
+/// pair, a range for consecutive numbers (`Evo DI 1`/`Evo DI 2` →
+/// `Evo DI 1–2`), the one name when both match or one is empty, else
+/// `a / b`.
 #[must_use]
 pub fn pair_name(left: &str, right: &str) -> String {
     if let (Some((a, Side::Left)), Some((b, Side::Right))) = (lr_split(left), lr_split(right))
         && a == b
     {
         return a;
+    }
+    if let (Some((pa, na)), Some((pb, nb))) = (
+        crate::proto::split_port_number(left.trim()),
+        crate::proto::split_port_number(right.trim()),
+    ) && pa == pb
+        && na.checked_add(1) == Some(nb)
+    {
+        return format!("{pa}{na}–{nb}");
     }
     match (left.trim(), right.trim()) {
         (a, b) if a == b => a.to_owned(),
@@ -373,6 +383,9 @@ mod tests {
         assert_eq!(pair_name("Mix 2 L", "Mix 2 R"), "Mix 2");
         assert_eq!(pair_name("TB Bass", "TB Engineer"), "TB Bass / TB Engineer");
         assert_eq!(pair_name("Synth", "Synth"), "Synth");
+        assert_eq!(pair_name("AFX Out 7", "AFX Out 8"), "AFX Out 7–8");
+        assert_eq!(pair_name("Evo DI 1", "Evo DI 2"), "Evo DI 1–2");
+        assert_eq!(pair_name("Evo DI 1", "Evo DI 3"), "Evo DI 1 / Evo DI 3");
     }
 
     #[test]

@@ -77,6 +77,10 @@ impl DeviceFamily for AntelopeGalaxy32Family {
     fn connect(&self, config: DeviceConfig, ctx: ConnectCtx) -> ConnectFuture {
         antelope_galaxy32(config, ctx, Arc::clone(&self.announces))
     }
+
+    fn port_namer(&self) -> Option<std::sync::Arc<dyn patchbay::naming::PortNamer>> {
+        Some(std::sync::Arc::new(crate::GalaxyNamer))
+    }
 }
 
 /// How long Antelope discovery listens for multicast announces.

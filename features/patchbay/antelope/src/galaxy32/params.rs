@@ -87,6 +87,11 @@ pub enum ParamPath {
         slot: u8,
         field: String,
     },
+    /// A stereo link (read only): `link/<table>/<pair>`, pair 1-based.
+    Link {
+        table: &'static tables::LinkTable,
+        pair: u8,
+    },
 }
 
 /// Parse a 1-based index in `1..=max` into 0-based.
@@ -135,6 +140,10 @@ impl ParamPath {
                 slot: one_based(k, u8::try_from(AFX_SLOTS).ok()?)?,
                 field: (*f).to_owned(),
             },
+            ["link", t, pair] => Self::Link {
+                table: tables::LINK_TABLES.iter().find(|x| x.key == *t)?,
+                pair: one_based(pair, u8::MAX)?,
+            },
             _ => return None,
         })
     }
@@ -168,6 +177,11 @@ pub fn afx_effect_path(strip: u8, slot: u8) -> String {
         u16::from(strip).saturating_add(1),
         u16::from(slot).saturating_add(1)
     )
+}
+
+/// `link/<table>/<pair>` (pair 0-based in, 1-based out).
+pub fn link_path(table: &tables::LinkTable, pair: u8) -> String {
+    format!("link/{}/{}", table.key, u16::from(pair).saturating_add(1))
 }
 
 pub fn monitor_path(t: MonitorToggle) -> String {
@@ -328,6 +342,16 @@ pub fn describe(p: &ParamPath, afx_options: &[String]) -> Descriptor {
                 options: afx_options.to_vec(),
             },
         ),
+        ParamPath::Link { table, pair } => Descriptor {
+            label: format!(
+                "{} pair {} stereo link",
+                table.key.to_ascii_uppercase(),
+                u16::from(*pair).saturating_add(1)
+            ),
+            kind: ParamKind::Toggle,
+            writable: false,
+            disruptive: false,
+        },
         ParamPath::AfxField { strip, slot, field } => d(
             format!(
                 "AFX {} slot {} {field}",
@@ -538,6 +562,19 @@ pub fn notification_events(call: &Call) -> Vec<DeviceEvent> {
                     send: raw,
                 };
                 out.push(changed(strip_path(mixer, ch, f), strip_value(f, strip)));
+            }
+        }
+        "set_stereo_link" => {
+            let (Some(periph), Some(pair), Some(linked)) =
+                (arg_u8(call, 0), arg_u8(call, 1), arg_u8(call, 2))
+            else {
+                return out;
+            };
+            if let Some(table) = tables::LINK_TABLES.iter().find(|t| t.ext3 == periph) {
+                out.push(changed(
+                    link_path(table, pair),
+                    ParamValue::Toggle(linked != 0),
+                ));
             }
         }
         "set_routing" => {

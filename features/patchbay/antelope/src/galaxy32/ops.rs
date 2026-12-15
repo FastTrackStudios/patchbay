@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::tables::{
-    self, AFX_SLOTS, AFX_STRIPS, MIXER_STRIPS, MIXERS, MONITOR_OUTPUT, ROUTING_PAGES,
+    self, AFX_SLOTS, AFX_STRIPS, LinkTable, MIXER_STRIPS, MIXERS, MONITOR_OUTPUT, ROUTING_PAGES,
     ROUTING_SLOTS, ext2,
 };
 use crate::client::Client;
@@ -523,6 +523,20 @@ impl Galaxy32 {
         self.client
             .request(method, Vec::new(), ext3(index), (ext2, u64::from(index)))
             .await
+    }
+
+    /// A stereo-link table (`get_*_links`): one flag per channel pair.
+    ///
+    /// # Errors
+    /// Request failure or shape mismatch.
+    pub async fn get_links(&self, table: &LinkTable) -> Result<Vec<bool>> {
+        #[derive(serde::Deserialize)]
+        struct Linked {
+            linked: u8,
+        }
+        let v = self.get(table.method, ext2::LINKS, table.ext3).await?;
+        let flags: Vec<Linked> = serde_json::from_value(v)?;
+        Ok(flags.into_iter().map(|l| l.linked != 0).collect())
     }
 
     /// `get_mixer {ext3: mixer}` → 33 entries (0 = master, 1..=32 strips).
