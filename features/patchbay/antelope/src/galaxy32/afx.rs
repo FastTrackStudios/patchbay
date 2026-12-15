@@ -6,9 +6,15 @@
 //! effect's type id is the `ext3` of its `get_<name>_conf` schema header
 //! (cross-checked against captured `set_afx_order` slots).
 //!
-//! TODO(afx-read): per-instance read-back is not understood —
-//! `get_<name>_conf` ignores the instance argument and returns some other
-//! instance — so parameter values can't be read from the device yet.
+//! Reads are per instance, the way the panel sends them
+//! (`antelope/ui/afx/base.py` `get_data_from_device`):
+//! `["get_<name>_conf", [inst_id], {"ext3": 0x8000_0000 | type_id}]`. Bit
+//! 31 of `ext3` asks for the one instance named by the payload's `id`;
+//! without it the device answers with instance 0, whatever `id` says. The
+//! reply is `[{enabled, <fields…>}]`: the set fields after `[type_id,
+//! inst_id]`, behind the insert's `enabled` flag (written with
+//! `set_afx_bypass [inst_id, type_id, enabled]`, not with the config).
+//!
 //! TODO(afx-units): values are raw schema integers/floats; knob units and
 //! ranges are unmapped.
 
@@ -19,8 +25,11 @@ use crate::error::{AntelopeError, Result};
 use crate::protocol::RPC_SCHEMA;
 use crate::protocol::call::Call;
 
-/// Type ids missing from the schema (no `get_<name>_conf`), from captures.
-const TYPE_ID_OVERRIDES: [(&str, u8); 1] = [("antares_autotune", 52)];
+/// Schema `ext2` of every `get_<name>_conf` read.
+pub const AFX_CONF_EXT2: u64 = 7;
+/// `ext3` bit that makes a `get_<name>_conf` read the instance in its
+/// payload instead of instance 0.
+pub const AFX_SINGLE_INSTANCE: u64 = 0x8000_0000;
 
 /// Scalar field type from the schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,8 +117,12 @@ pub struct AfxField {
 pub struct AfxEffect {
     /// Schema name, e.g. `opto2a`.
     pub name: String,
-    /// `set_<name>_conf`.
+    /// `set_<name>_conf` (`set_compressor_cfg` for the compressor).
     pub set_method: String,
+    /// `get_<name>_conf` / `get_<name>_configs`, when its reply is
+    /// `enabled` followed by [`AfxEffect::fields`] (every generic effect
+    /// and `guitar_cab`; not `eq`).
+    pub get_method: Option<String>,
     /// Type id used in `set_afx_order` slots and as arg 0.
     pub type_id: Option<u8>,
     /// Fields after `[type_id, inst_id]`, in wire order.
@@ -119,7 +132,50 @@ pub struct AfxEffect {
     pub generic: bool,
 }
 
+/// One AFX instance as the device reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AfxConfig {
+    /// `false` = bypassed.
+    pub enabled: bool,
+    /// [`AfxEffect::fields`] values, in order.
+    pub values: Vec<Value>,
+}
+
 impl AfxEffect {
+    /// The per-instance read of `inst` and the `(ext2, ext3)` its reply
+    /// carries; `None` when the effect has no such read.
+    #[must_use]
+    pub fn read_call(&self, inst: u8) -> Option<(Call, (u64, u64))> {
+        let method = self.get_method.as_ref()?;
+        let ext3 = AFX_SINGLE_INSTANCE | u64::from(self.type_id?);
+        let call = Call::new(method.clone()).arg(inst).kwarg("ext3", ext3);
+        Some((call, (AFX_CONF_EXT2, ext3)))
+    }
+
+    /// Decode a [`AfxEffect::read_call`] reply.
+    ///
+    /// # Errors
+    /// The reply isn't `[{enabled, <every field>}]`.
+    pub fn parse_read(&self, contents: &Value) -> Result<AfxConfig> {
+        let entry = contents
+            .as_array()
+            .and_then(|a| a.first())
+            .unwrap_or(contents);
+        let field = |name: &str| {
+            entry
+                .get(name)
+                .cloned()
+                .ok_or_else(|| AntelopeError::Protocol(format!("{} reply: no `{name}`", self.name)))
+        };
+        let enabled = field("enabled")?.as_u64().is_some_and(|n| n != 0);
+        let values = self
+            .fields
+            .iter()
+            .map(|f| field(&f.name))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(AfxConfig { enabled, values })
+    }
+
     /// Field index by name.
     #[must_use]
     pub fn field_index(&self, name: &str) -> Option<usize> {
@@ -188,6 +244,71 @@ impl AfxEffect {
     }
 }
 
+/// The effect a `set_<name>_conf` / `set_<name>_cfg` entry describes.
+fn effect_from_schema(
+    requests: &Map<String, Value>,
+    method: &str,
+    spec: &Value,
+) -> Option<AfxEffect> {
+    let stem = method.strip_prefix("set_")?;
+    let name = stem
+        .strip_suffix("_conf")
+        .or_else(|| stem.strip_suffix("_cfg"))?;
+    let fields: Vec<(String, AfxFieldType)> = spec
+        .pointer("/params/fields")?
+        .as_array()?
+        .iter()
+        .filter_map(|f| {
+            let arr = f.as_array()?;
+            let (fname, rest) = arr.split_first()?;
+            Some((fname.as_str()?.to_owned(), AfxFieldType::parse(rest)))
+        })
+        .collect();
+    let generic = fields.first().is_some_and(|(n, _)| n == "type_id")
+        && fields.get(1).is_some_and(|(n, _)| n == "inst_id");
+    let fields: Vec<AfxField> = fields
+        .into_iter()
+        .skip_while(|(n, _)| matches!(n.as_str(), "type_id" | "inst_id" | "cab_cmd_type"))
+        .map(|(name, ty)| AfxField { name, ty })
+        .collect();
+    let get = [format!("get_{name}_conf"), format!("get_{name}_configs")]
+        .into_iter()
+        .find_map(|g| requests.get(&g).map(|spec| (g, spec)));
+    let type_id = get
+        .as_ref()
+        .and_then(|(_, spec)| spec.pointer("/header/ext3"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u8::try_from(n).ok());
+    let get_method = get.and_then(|(g, spec)| reads_one_instance(spec, &fields).then_some(g));
+    Some(AfxEffect {
+        name: name.to_owned(),
+        set_method: method.to_owned(),
+        get_method,
+        type_id,
+        fields,
+        generic,
+    })
+}
+
+/// Whether a get takes an instance `id` and answers `enabled` followed
+/// by `fields`.
+fn reads_one_instance(get: &Value, fields: &[AfxField]) -> bool {
+    if get.pointer("/params/fields/0/0").and_then(Value::as_str) != Some("id") {
+        return false;
+    }
+    let Some(returned) = get.pointer("/returns/fields").and_then(Value::as_array) else {
+        return false;
+    };
+    let names: Vec<&str> = returned.iter().filter_map(|f| f.get(0)?.as_str()).collect();
+    names.split_first().is_some_and(|(first, rest)| {
+        *first == "enabled"
+            && rest
+                .iter()
+                .copied()
+                .eq(fields.iter().map(|f| f.name.as_str()))
+    })
+}
+
 /// All effects in the embedded Manager Server schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AfxCatalog {
@@ -217,44 +338,7 @@ impl AfxCatalog {
         let mut effects: Vec<AfxEffect> = schema
             .requests
             .iter()
-            .filter_map(|(method, spec)| {
-                let name = method.strip_prefix("set_")?.strip_suffix("_conf")?;
-                let fields: Vec<(String, AfxFieldType)> = spec
-                    .pointer("/params/fields")?
-                    .as_array()?
-                    .iter()
-                    .filter_map(|f| {
-                        let arr = f.as_array()?;
-                        let (fname, rest) = arr.split_first()?;
-                        Some((fname.as_str()?.to_owned(), AfxFieldType::parse(rest)))
-                    })
-                    .collect();
-                let generic = fields.first().is_some_and(|(n, _)| n == "type_id")
-                    && fields.get(1).is_some_and(|(n, _)| n == "inst_id");
-                let type_id = schema
-                    .requests
-                    .get(&format!("get_{name}_conf"))
-                    .and_then(|g| g.pointer("/header/ext3"))
-                    .and_then(Value::as_u64)
-                    .and_then(|n| u8::try_from(n).ok())
-                    .or_else(|| {
-                        TYPE_ID_OVERRIDES
-                            .iter()
-                            .find(|(n, _)| *n == name)
-                            .map(|(_, id)| *id)
-                    });
-                Some(AfxEffect {
-                    name: name.to_owned(),
-                    set_method: method.clone(),
-                    type_id,
-                    fields: fields
-                        .into_iter()
-                        .skip(2)
-                        .map(|(name, ty)| AfxField { name, ty })
-                        .collect(),
-                    generic,
-                })
-            })
+            .filter_map(|(method, spec)| effect_from_schema(&schema.requests, method, spec))
             .collect();
         effects.sort_by(|a, b| a.type_id.cmp(&b.type_id).then_with(|| a.name.cmp(&b.name)));
         Ok(Self { effects })

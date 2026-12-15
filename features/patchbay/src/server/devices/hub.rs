@@ -23,7 +23,7 @@ use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
 use super::cache::DiscoveryCache;
-use super::wire;
+use super::{names, wire};
 use crate::family::{Adapter, ConnectCtx, ConnectError, DeviceFamily, Families};
 use crate::server::plan::devices::{self as planner, DeviceOp};
 use crate::server::presets::PresetStore;
@@ -385,16 +385,62 @@ impl DeviceHub {
         Ok(wire::view(slot.summary(), &snap))
     }
 
+    /// The device's params under `prefix`, its channel names
+    /// (`name/<GROUP>/<n>`, see [`names`]) included when its family
+    /// names its ports.
     pub(crate) async fn params(
         &self,
         id: &str,
         prefix: &str,
     ) -> Result<Vec<ParamView>, PatchbayError> {
+        let slot = Arc::clone(self.resolve(id)?);
         let v = self.view(id).await?;
+        let names = self.name_params(&slot, &v);
         Ok(v.params
             .into_iter()
+            .chain(names)
             .filter(|p| path_in_prefix(&p.path, prefix))
             .collect())
+    }
+
+    /// `slot`'s channel-name params (none unless its family names ports).
+    fn name_params(&self, slot: &Slot, v: &DeviceView) -> Vec<ParamView> {
+        if slot.naming.is_none() {
+            return Vec::new();
+        }
+        names::params(
+            v.inputs.iter().chain(&v.outputs),
+            &self.presets.channel_names(&slot.config.name),
+        )
+    }
+
+    /// Write a `name/<GROUP>/<n>` param: patchbay's channel name, not
+    /// the device. Returns the param as it now reads.
+    async fn set_name_param(
+        &self,
+        id: &str,
+        path: &str,
+        value: &DeviceParamValue,
+    ) -> Result<ParamView, PatchbayError> {
+        let slot = Arc::clone(self.resolve(id)?);
+        let v = self.view(id).await?;
+        let key = slot
+            .naming
+            .as_ref()
+            .and_then(|_| names::channel_key(path, v.inputs.iter().chain(&v.outputs)))
+            .ok_or_else(|| PatchbayError::not_found("device param", &path))?;
+        let DeviceParamValue::Text(name) = value else {
+            return Err(PatchbayError::device(
+                "invalid_value",
+                format!("{path}: a channel name is text"),
+            ));
+        };
+        self.set_channel_name(id, key, name.trim().to_owned())
+            .await?;
+        self.name_params(&slot, &v)
+            .into_iter()
+            .find(|p| p.path == path)
+            .ok_or_else(|| PatchbayError::not_found("device param", &path))
     }
 
     async fn apply(
@@ -421,6 +467,9 @@ impl DeviceHub {
         value: &DeviceParamValue,
         allow_disruptive: bool,
     ) -> Result<ParamView, PatchbayError> {
+        if path.starts_with(names::PREFIX) {
+            return self.set_name_param(id, path, value).await;
+        }
         let slot = self.resolve(id)?;
         let adapter = slot.adapter()?;
         Self::apply(&adapter, path, value, allow_disruptive).await?;

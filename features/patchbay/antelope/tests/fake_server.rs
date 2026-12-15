@@ -160,16 +160,13 @@ async fn adapter_mixer_monitor_afx_and_guards() {
         st.lock().await.afx[&15],
         vec![json!({"type": 59, "inst": 6})]
     );
-    // Single-field AFX write needs known values first.
-    assert!(matches!(
-        a.set_param("afx/strip/16/slot/1/gain", ParamValue::Int(40))
-            .await,
-        Err(DeviceError::Unsupported(_))
-    ));
-    a.set_afx_conf(16, 1, &[json!(0), json!(1), json!(31), json!(1)])
+    // A single-field AFX write reads the instance's other fields from the
+    // device first (all zero on a fresh instance), then confirms by
+    // reading back.
+    a.set_param("afx/strip/16/slot/1/gain", ParamValue::Int(40))
         .await
         .unwrap();
-    a.set_param("afx/strip/16/slot/1/gain", ParamValue::Int(40))
+    a.set_afx_conf(16, 1, &[json!(0), json!(1), json!(31), json!(1)])
         .await
         .unwrap();
     // A read round-trip flushes the fire-and-forget writes before it.
@@ -185,8 +182,8 @@ async fn adapter_mixer_monitor_afx_and_guards() {
         assert_eq!(
             conf,
             [
-                r#"["set_opto2a_conf",[59,6,0,1,31,1],{}]"#,
-                r#"["set_opto2a_conf",[59,6,0,1,40,1],{}]"#
+                r#"["set_opto2a_conf",[59,6,0,0,40,0],{}]"#,
+                r#"["set_opto2a_conf",[59,6,0,1,31,1],{}]"#
             ]
         );
     }
@@ -296,4 +293,29 @@ async fn snapshot_maps_to_generic_model() {
     assert_eq!(p("afx/strip/25/slot/1/effect").value, ParamValue::Enum(59));
     assert_eq!(p("afx/strip/16/slot/1/effect").value, ParamValue::Enum(0));
     assert!(snap.info.online);
+}
+
+/// A section that never answers costs only itself: the snapshot and the
+/// other params still come back, and nothing after it is asked.
+#[tokio::test]
+async fn a_silent_section_costs_only_itself() {
+    let (addr, st) = fake().await;
+    st.lock().await.silent.insert("get_mic_emulations".into());
+    let a = Galaxy32Adapter::connect(addr, &announce(addr))
+        .await
+        .unwrap();
+    let params = a.snapshot().await.unwrap().params;
+    let has = |prefix: &str| params.iter().any(|p| p.path.starts_with(prefix));
+    assert!(has("mixer/panning_law"), "read before the silent section");
+    assert!(!has("mic_emu/"), "the silent section");
+    assert!(!has("surround/"), "not asked after it");
+    assert!(has("mixer/1/strip/"), "the rest of the device");
+    assert!(
+        !st.lock()
+            .await
+            .calls
+            .iter()
+            .any(|c| c.method == "get_surround"),
+        "asked on after a timeout"
+    );
 }

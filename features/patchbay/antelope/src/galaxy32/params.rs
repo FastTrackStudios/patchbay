@@ -9,24 +9,125 @@
 //! | `mixer/{1-4}/master/{level,pan,mute,solo,send}` | same |
 //! | `mixer/{1-4}/reverb/{room_size,…,on}` | Int 0..=255 (`on`: Toggle) |
 //! | `monitor/{volume,mute,dim,mono}` | Int (raw) / Toggle |
-//! | `trim/line_in/control` | Enum ALL/MANUAL |
+//! | `trim/{line_in,line_out}/control` | Enum ALL/MANUAL |
 //! | `trim/line_in/{1-32}` | Level (dBu, 22.0 = no attenuation) |
+//! | `trim/line_out/{1-32}` | Level (dB of attenuation, 0 = none) |
 //! | `clock/{sync_source,sample_rate}` | Enum, **disruptive** |
 //! | `clock/{measured_rate,locked}` | read-only |
 //! | `afx/strip/{1-32}/slot/{1-8}/effect` | Enum (index = effect type id) |
-//! | `afx/strip/{1-32}/slot/{1-8}/{field}` | Int/raw, write-only (see afx.rs) |
+//! | `afx/strip/{1-32}/slot/{1-8}/bypass` | Toggle |
+//! | `afx/strip/{1-32}/slot/{1-8}/{field}` | the effect's schema type (raw) |
+//! | `link/{adat,spdif,mixer,afx}/{pair}` | Toggle (`mic_line`: read-only) |
+//! | `mixer/panning_law` | Enum 0 / -6 / -3 / -4.5 dB |
+//! | `mic_emu/{1-8}/{target,emu_model,ch_swap,pattern}` | Int (raw) |
+//! | `surround/{1-16}/{delay,gain,invert}` | Int (raw, panel ranges) |
+//! | `surround/{1-16}/eq/{1-16}/{freq,q,gain,type}` | Int (Hz, Q×100, dB×100, type) |
+//! | `surround/global/…` | Int, read-only |
+//! | `hdx/delays/{1-2}/{1-32}` | Int, read-only |
+//! | cyclic-state params (`display/brightness`, `adat/gain/N`, …) | see cyclic.rs |
 
 use patchbay::device::{ChannelRef, Crosspoint, DeviceEvent, ParamKind, ParamValue};
 use serde_json::Value;
 
-use super::afx::AfxCatalog;
+use super::afx::{AfxCatalog, AfxField, AfxFieldType};
+use super::cyclic::CyclicParam;
 use super::ops::{DeviceState, MonitorToggle, ReverbConfig, RouteSlot, TrimLevel};
+use super::sections::{MicEmulation, SurroundBand, SurroundChannel, link_table};
 use super::tables::{
-    self, AFX_SLOTS, AFX_STRIPS, ATTENUATION_OFF, MIXER_STRIPS, MIXERS, PAN_CENTER, PAN_LEFT,
-    PAN_RIGHT, ROUTING_SLOTS, SAMPLE_RATES, SYNC_SOURCES, TRIM_CONTROL_OPTIONS, TRIM_LINE_IN,
+    self, AFX_SLOTS, AFX_STRIPS, ATTENUATION_OFF, MIC_EMUS, MIXER_STRIPS, MIXERS, PAN_CENTER,
+    PAN_LEFT, PAN_RIGHT, PANNING_LAWS, ROUTING_SLOTS, SAMPLE_RATES, SURROUND_BANDS,
+    SURROUND_CHANNELS, SYNC_SOURCES, TRIM_CONTROL_OPTIONS, TRIM_LINE_IN, TRIM_LINE_OUT,
     TRIM_REFERENCE_DBU,
 };
 use crate::protocol::call::Call;
+
+/// A trim bank (`get_trim_configs {ext3: id}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrimBank {
+    /// LINE IN, levels in dBu.
+    LineIn,
+    /// LINE OUT, levels in dB of attenuation.
+    LineOut,
+}
+
+impl TrimBank {
+    /// Both banks.
+    pub const ALL: [Self; 2] = [Self::LineIn, Self::LineOut];
+
+    /// `trim_id` on the wire.
+    #[must_use]
+    pub const fn id(self) -> u8 {
+        match self {
+            Self::LineIn => TRIM_LINE_IN,
+            Self::LineOut => TRIM_LINE_OUT,
+        }
+    }
+
+    /// Path segment.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::LineIn => "line_in",
+            Self::LineOut => "line_out",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|b| b.key() == key)
+    }
+
+    fn from_id(id: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|b| b.id() == id)
+    }
+
+    /// A level as the param reports it.
+    #[must_use]
+    pub fn value(self, l: TrimLevel) -> ParamValue {
+        ParamValue::Level(match self {
+            Self::LineIn => l.dbu(),
+            Self::LineOut => l.dbu() - TRIM_REFERENCE_DBU,
+        })
+    }
+
+    /// A param value back to the wire level.
+    #[must_use]
+    pub fn level(self, db: f64) -> Option<TrimLevel> {
+        match self {
+            Self::LineIn => dbu_trim(db),
+            Self::LineOut => dbu_trim(db + TRIM_REFERENCE_DBU),
+        }
+    }
+
+    fn kind(self) -> ParamKind {
+        // TODO(trim-range): the bottom of both ranges is unconfirmed.
+        match self {
+            Self::LineIn => ParamKind::Level {
+                min_db: 0.0,
+                max_db: TRIM_REFERENCE_DBU,
+            },
+            Self::LineOut => ParamKind::Level {
+                min_db: -TRIM_REFERENCE_DBU,
+                max_db: 0.0,
+            },
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::LineIn => "LINE IN",
+            Self::LineOut => "LINE OUT",
+        }
+    }
+}
+
+/// What a param path is checked against besides its own grammar.
+#[derive(Debug, Clone, Default)]
+pub struct Catalog {
+    /// AFX effect enum options (index = type id).
+    pub afx_options: Vec<String>,
+    /// The cyclic-state params.
+    pub cyclic: Vec<CyclicParam>,
+}
 
 /// Mixer strip field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,8 +171,9 @@ pub enum ParamPath {
     },
     MonitorVolume,
     MonitorToggle(MonitorToggle),
-    TrimControl,
+    TrimControl(TrimBank),
     TrimLevel {
+        bank: TrimBank,
         ch: u8,
     },
     SyncSource,
@@ -87,11 +189,38 @@ pub enum ParamPath {
         slot: u8,
         field: String,
     },
-    /// A stereo link (read only): `link/<table>/<pair>`, pair 1-based.
+    AfxBypass {
+        strip: u8,
+        slot: u8,
+    },
+    /// A stereo link: `link/<table>/<pair>`, pair 1-based.
     Link {
         table: &'static tables::LinkTable,
         pair: u8,
     },
+    PanningLaw,
+    MicEmu {
+        ch: u8,
+        field: &'static str,
+    },
+    Surround {
+        ch: u8,
+        field: &'static str,
+    },
+    SurroundEq {
+        ch: u8,
+        band: u8,
+        field: &'static str,
+    },
+    /// A `get_surround_global` field (read-only), path after `surround/global/`.
+    SurroundGlobal(String),
+    /// HDX compensation delay (read-only), bank and channel 0-based.
+    HdxDelay {
+        bank: u8,
+        ch: u8,
+    },
+    /// Index into [`Catalog::cyclic`].
+    Cyclic(usize),
 }
 
 /// Parse a 1-based index in `1..=max` into 0-based.
@@ -101,9 +230,16 @@ fn one_based(s: &str, max: u8) -> Option<u8> {
 }
 
 impl ParamPath {
-    pub(crate) fn parse(path: &str) -> Option<Self> {
+    pub(crate) fn parse(path: &str, catalog: &Catalog) -> Option<Self> {
+        if let Some(i) = catalog.cyclic.iter().position(|c| c.path == path) {
+            return Some(Self::Cyclic(i));
+        }
         let parts: Vec<&str> = path.split('/').collect();
-        Some(match parts.as_slice() {
+        Self::parse_parts(&parts)
+    }
+
+    fn parse_parts(parts: &[&str]) -> Option<Self> {
+        Some(match parts {
             ["mixer", m, "strip", ch, f] => Self::Strip {
                 mixer: one_based(m, MIXERS)?,
                 // Strips are 1-based on the wire too (0 = master).
@@ -123,8 +259,9 @@ impl ParamPath {
             ["monitor", "dim"] => Self::MonitorToggle(MonitorToggle::Dim),
             ["monitor", "mute"] => Self::MonitorToggle(MonitorToggle::Mute),
             ["monitor", "mono"] => Self::MonitorToggle(MonitorToggle::Mono),
-            ["trim", "line_in", "control"] => Self::TrimControl,
-            ["trim", "line_in", ch] => Self::TrimLevel {
+            ["trim", bank, "control"] => Self::TrimControl(TrimBank::from_key(bank)?),
+            ["trim", bank, ch] => Self::TrimLevel {
+                bank: TrimBank::from_key(bank)?,
                 ch: one_based(ch, 32)?,
             },
             ["clock", "sync_source"] => Self::SyncSource,
@@ -132,6 +269,10 @@ impl ParamPath {
             ["clock", "measured_rate"] => Self::MeasuredRate,
             ["clock", "locked"] => Self::Locked,
             ["afx", "strip", s, "slot", k, "effect"] => Self::AfxEffect {
+                strip: one_based(s, AFX_STRIPS)?,
+                slot: one_based(k, u8::try_from(AFX_SLOTS).ok()?)?,
+            },
+            ["afx", "strip", s, "slot", k, "bypass"] => Self::AfxBypass {
                 strip: one_based(s, AFX_STRIPS)?,
                 slot: one_based(k, u8::try_from(AFX_SLOTS).ok()?)?,
             },
@@ -143,6 +284,27 @@ impl ParamPath {
             ["link", t, pair] => Self::Link {
                 table: tables::LINK_TABLES.iter().find(|x| x.key == *t)?,
                 pair: one_based(pair, u8::MAX)?,
+            },
+            ["mixer", "panning_law"] => Self::PanningLaw,
+            ["mic_emu", ch, f] => Self::MicEmu {
+                ch: one_based(ch, MIC_EMUS)?,
+                field: MicEmulation::FIELDS.into_iter().find(|x| x == f)?,
+            },
+            ["surround", "global", rest @ ..] if !rest.is_empty() => {
+                Self::SurroundGlobal(rest.join("/"))
+            }
+            ["surround", ch, "eq", band, f] => Self::SurroundEq {
+                ch: one_based(ch, u8::try_from(SURROUND_CHANNELS).ok()?)?,
+                band: one_based(band, SURROUND_BANDS)?,
+                field: SurroundBand::FIELDS.iter().find(|x| x.name == *f)?.name,
+            },
+            ["surround", ch, f] => Self::Surround {
+                ch: one_based(ch, u8::try_from(SURROUND_CHANNELS).ok()?)?,
+                field: SurroundChannel::FIELDS.iter().find(|x| x.name == *f)?.name,
+            },
+            ["hdx", "delays", bank, ch] => Self::HdxDelay {
+                bank: one_based(bank, 2)?,
+                ch: one_based(ch, 32)?,
             },
             _ => return None,
         })
@@ -167,16 +329,38 @@ pub fn reverb_path(mixer: u8, field: &str) -> String {
     )
 }
 
-pub fn trim_path(ch: u8) -> String {
-    format!("trim/line_in/{}", u16::from(ch).saturating_add(1))
+pub fn trim_path(bank: TrimBank, ch: u8) -> String {
+    format!("trim/{}/{}", bank.key(), u16::from(ch).saturating_add(1))
+}
+
+pub fn trim_control_path(bank: TrimBank) -> String {
+    format!("trim/{}/control", bank.key())
+}
+
+/// 1-based path segment of a 0-based index.
+fn n(i: u8) -> u16 {
+    u16::from(i).saturating_add(1)
+}
+
+/// `afx/strip/S/slot/K/<leaf>` (0-based in, 1-based out).
+pub fn afx_path(strip: u8, slot: u8, leaf: &str) -> String {
+    format!("afx/strip/{}/slot/{}/{leaf}", n(strip), n(slot))
+}
+
+pub fn mic_emu_path(ch: u8, field: &str) -> String {
+    format!("mic_emu/{}/{field}", n(ch))
+}
+
+pub fn surround_path(ch: u8, field: &str) -> String {
+    format!("surround/{}/{field}", n(ch))
+}
+
+pub fn surround_eq_path(ch: u8, band: u8, field: &str) -> String {
+    format!("surround/{}/eq/{}/{field}", n(ch), n(band))
 }
 
 pub fn afx_effect_path(strip: u8, slot: u8) -> String {
-    format!(
-        "afx/strip/{}/slot/{}/effect",
-        u16::from(strip).saturating_add(1),
-        u16::from(slot).saturating_add(1)
-    )
+    afx_path(strip, slot, "effect")
 }
 
 /// `link/<table>/<pair>` (pair 0-based in, 1-based out).
@@ -272,7 +456,7 @@ fn clock_descriptor(p: &ParamPath) -> Descriptor {
     }
 }
 
-pub fn describe(p: &ParamPath, afx_options: &[String]) -> Descriptor {
+pub fn describe(p: &ParamPath, catalog: &Catalog) -> Descriptor {
     let d = |label: String, kind: ParamKind| Descriptor {
         label,
         kind,
@@ -314,19 +498,18 @@ pub fn describe(p: &ParamPath, afx_options: &[String]) -> Descriptor {
             },
         ),
         ParamPath::MonitorToggle(t) => d(format!("Monitor {}", t.state_key()), ParamKind::Toggle),
-        ParamPath::TrimControl => d(
-            "LINE IN trim mode".into(),
+        ParamPath::TrimControl(bank) => d(
+            format!("{} trim mode", bank.label()),
             ParamKind::Enum {
                 options: names(&TRIM_CONTROL_OPTIONS),
             },
         ),
-        ParamPath::TrimLevel { ch } => d(
-            format!("LINE IN {} trim (dBu)", u16::from(*ch).saturating_add(1)),
-            // TODO(trim-range): bottom of the trim range is unconfirmed.
-            ParamKind::Level {
-                min_db: 0.0,
-                max_db: TRIM_REFERENCE_DBU,
+        ParamPath::TrimLevel { bank, ch } => d(
+            match bank {
+                TrimBank::LineIn => format!("LINE IN {} trim (dBu)", n(*ch)),
+                TrimBank::LineOut => format!("LINE OUT {} trim (dB)", n(*ch)),
             },
+            bank.kind(),
         ),
         ParamPath::SyncSource
         | ParamPath::SampleRate
@@ -339,8 +522,12 @@ pub fn describe(p: &ParamPath, afx_options: &[String]) -> Descriptor {
                 u16::from(*slot).saturating_add(1)
             ),
             ParamKind::Enum {
-                options: afx_options.to_vec(),
+                options: catalog.afx_options.clone(),
             },
+        ),
+        ParamPath::AfxBypass { strip, slot } => d(
+            format!("AFX {} slot {} bypass", n(*strip), n(*slot)),
+            ParamKind::Toggle,
         ),
         ParamPath::Link { table, pair } => Descriptor {
             label: format!(
@@ -349,9 +536,16 @@ pub fn describe(p: &ParamPath, afx_options: &[String]) -> Descriptor {
                 u16::from(*pair).saturating_add(1)
             ),
             kind: ParamKind::Toggle,
-            writable: false,
+            writable: table.writable,
             disruptive: false,
         },
+        ParamPath::PanningLaw
+        | ParamPath::MicEmu { .. }
+        | ParamPath::Surround { .. }
+        | ParamPath::SurroundEq { .. }
+        | ParamPath::SurroundGlobal(_)
+        | ParamPath::HdxDelay { .. }
+        | ParamPath::Cyclic(_) => section_descriptor(p, catalog),
         ParamPath::AfxField { strip, slot, field } => d(
             format!(
                 "AFX {} slot {} {field}",
@@ -363,6 +557,101 @@ pub fn describe(p: &ParamPath, afx_options: &[String]) -> Descriptor {
                 max: i64::from(u32::MAX),
             },
         ),
+    }
+}
+
+/// The sections outside the router and mixers (see `sections`, `cyclic`).
+fn section_descriptor(p: &ParamPath, catalog: &Catalog) -> Descriptor {
+    let rw = |label: String, kind: ParamKind| Descriptor {
+        label,
+        kind,
+        writable: true,
+        disruptive: false,
+    };
+    let ro = |label: String, kind: ParamKind| Descriptor {
+        writable: false,
+        ..rw(label, kind)
+    };
+    let int = |min: i64, max: i64| ParamKind::Int { min, max };
+    match p {
+        ParamPath::PanningLaw => rw(
+            "Mixer panning law".into(),
+            ParamKind::Enum {
+                options: names(&PANNING_LAWS),
+            },
+        ),
+        ParamPath::MicEmu { ch, field } => {
+            rw(format!("Mic emulation {} {field}", n(*ch)), int(0, 255))
+        }
+        ParamPath::Surround { ch, field } => {
+            let r = SurroundChannel::FIELDS.iter().find(|f| f.name == *field);
+            rw(
+                format!("Surround {} {field} (raw)", n(*ch)),
+                int(r.map_or(0, |r| r.min), r.map_or(0, |r| r.max)),
+            )
+        }
+        ParamPath::SurroundEq { ch, band, field } => {
+            let r = SurroundBand::FIELDS.iter().find(|f| f.name == *field);
+            let unit = match *field {
+                "freq" => " (Hz)",
+                "q" => " (Q × 100)",
+                "gain" => " (dB × 100)",
+                _ => "",
+            };
+            rw(
+                format!("Surround {} EQ {} {field}{unit}", n(*ch), n(*band)),
+                int(r.map_or(0, |r| r.min), r.map_or(0, |r| r.max)),
+            )
+        }
+        ParamPath::SurroundGlobal(field) => ro(
+            format!("Surround global {field}"),
+            int(i64::from(i32::MIN), i64::from(u32::MAX)),
+        ),
+        ParamPath::HdxDelay { bank, ch } => ro(
+            format!("HDX {} compensation delay {} (samples)", n(*bank), n(*ch)),
+            int(0, 255),
+        ),
+        ParamPath::Cyclic(i) => catalog.cyclic.get(*i).map_or_else(
+            || ro(String::new(), ParamKind::Text),
+            |c| Descriptor {
+                label: c.label.clone(),
+                kind: c.kind.clone(),
+                writable: c.target.is_some(),
+                disruptive: c.disruptive,
+            },
+        ),
+        _ => ro(String::new(), ParamKind::Text),
+    }
+}
+
+/// The kind of one AFX field: its schema integer range, else text (floats
+/// and arrays, written as JSON).
+#[must_use]
+pub fn afx_field_kind(f: &AfxField) -> ParamKind {
+    f.ty.int_range()
+        .map_or(ParamKind::Text, |(min, max)| ParamKind::Int { min, max })
+}
+
+/// An AFX field's wire value as a param value.
+#[must_use]
+pub fn afx_field_value(f: &AfxField, v: &Value) -> ParamValue {
+    match (&f.ty, v.as_i64()) {
+        (AfxFieldType::F32 | AfxFieldType::Other(_), _) | (_, None) => {
+            ParamValue::Text(v.to_string())
+        }
+        (_, Some(n)) => ParamValue::Int(n),
+    }
+}
+
+/// A param value as an AFX field's wire value.
+#[must_use]
+pub fn afx_wire_value(v: &ParamValue) -> Option<Value> {
+    match v {
+        ParamValue::Int(n) => Some(Value::from(*n)),
+        ParamValue::Toggle(b) => Some(Value::from(u8::from(*b))),
+        ParamValue::Enum(n) => Some(Value::from(*n)),
+        ParamValue::Level(x) | ParamValue::Pan(x) => Some(Value::from(*x)),
+        ParamValue::Text(t) => serde_json::from_str(t).ok(),
     }
 }
 
@@ -570,7 +859,7 @@ pub fn notification_events(call: &Call) -> Vec<DeviceEvent> {
             else {
                 return out;
             };
-            if let Some(table) = tables::LINK_TABLES.iter().find(|t| t.ext3 == periph) {
+            if let Some(table) = link_table(periph) {
                 out.push(changed(
                     link_path(table, pair),
                     ParamValue::Toggle(linked != 0),
@@ -595,22 +884,30 @@ pub fn notification_events(call: &Call) -> Vec<DeviceEvent> {
             );
         }
         "set_trim_config" => {
-            let (Some(TRIM_LINE_IN), Some(control), Some(cells)) = (
-                arg_u8(call, 0),
+            let (Some(bank), Some(control), Some(cells)) = (
+                arg_u8(call, 0).and_then(TrimBank::from_id),
                 arg_u8(call, 1),
                 call.args.get(2).and_then(Value::as_array),
             ) else {
                 return out;
             };
             out.push(changed(
-                "trim/line_in/control".into(),
+                trim_control_path(bank),
                 ParamValue::Enum(u32::from(control)),
             ));
             for (ch, (whole, fract)) in
                 (0..).zip(cells.iter().filter_map(cell_pair).take(ROUTING_SLOTS))
             {
                 let l = TrimLevel { whole, fract };
-                out.push(changed(trim_path(ch), ParamValue::Level(l.dbu())));
+                out.push(changed(trim_path(bank, ch), bank.value(l)));
+            }
+        }
+        "set_panning_law" => {
+            if let Some(i) = arg_u8(call, 0) {
+                out.push(changed(
+                    "mixer/panning_law".into(),
+                    ParamValue::Enum(u32::from(i)),
+                ));
             }
         }
         "set_afx_order" => {
