@@ -307,6 +307,7 @@ impl PatchbayBackend {
                 store: &this.inner.store,
                 presets: &this.inner.presets,
                 engine: &this.inner.engine,
+                naming: &this.inner.naming,
             })
         })
         .await?
@@ -609,6 +610,7 @@ fn on_settled(
         store,
         presets,
         engine,
+        naming,
     });
     let links = apply_named_routes(store, presets, naming, engine);
 
@@ -1147,7 +1149,7 @@ impl PatchbayService for PatchbayBackend {
     ) -> Result<InputBus, PatchbayError> {
         self.bus_op(move |ctx| {
             let out = crate::server::input_buses::bind_slot(ctx, &bus, slot, &source)?;
-            apply_named_routes(ctx.store, ctx.presets, ctx.engine);
+            apply_named_routes(ctx.store, ctx.presets, ctx.naming, ctx.engine);
             Ok(out)
         })
         .await
@@ -1181,7 +1183,7 @@ impl PatchbayService for PatchbayBackend {
     ) -> Result<InputBus, PatchbayError> {
         self.bus_op(move |ctx| {
             let out = crate::server::input_buses::bind_pair(ctx, &bus, left, &sources)?;
-            apply_named_routes(ctx.store, ctx.presets, ctx.engine);
+            apply_named_routes(ctx.store, ctx.presets, ctx.naming, ctx.engine);
             Ok(out)
         })
         .await
