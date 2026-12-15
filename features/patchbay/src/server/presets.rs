@@ -968,6 +968,15 @@ mod styx_roundtrip {
                         muted: true,
                         ..crate::proto::MixSourceConfig::input("com.antelope.4202524000109")
                     },
+                    crate::proto::MixSourceConfig {
+                        map: "0:0,0:1".into(),
+                        processing: Some(crate::proto::VoiceProcessing {
+                            echo_reference: "com.google.Chrome".into(),
+                            auto_gain: false,
+                            ..crate::proto::VoiceProcessing::light()
+                        }),
+                        ..crate::proto::MixSourceConfig::input("Insta360Link2Pro_UID")
+                    },
                 ],
                 outputs: vec![crate::proto::MixOutputConfig {
                     device: "Broadcast_UID".into(),
@@ -983,6 +992,27 @@ mod styx_roundtrip {
         let parsed: FileFormat =
             facet_styx::from_str(&styx).unwrap_or_else(|e| panic!("parse: {e:?}\n{styx}"));
         assert_eq!(original, parsed, "styx round-trip must be lossless\n{styx}");
+    }
+
+    /// A mix saved before voice processing existed loads unchanged, and a
+    /// hand-written `processing` block fills in the `voice` defaults.
+    #[test]
+    fn mixes_without_processing_still_load() {
+        let styx = "mixes ({name Voice, sources ({kind input, target Insta360_UID, map \"0:0,0:1\"}), outputs ({device Voice_UID})})\n";
+        let parsed: FileFormat = facet_styx::from_str(styx).expect("parse old mix");
+        let source = &parsed.mixes[0].sources[0];
+        assert_eq!(source.processing, None);
+        assert_eq!(source.map, "0:0,0:1");
+        // Written back, an unprocessed source has no `processing` key.
+        let written = facet_styx::to_string(&parsed).expect("serialize");
+        assert!(!written.contains("processing"), "{written}");
+
+        let styx = "mixes ({name Voice, sources ({kind input, target Insta360_UID, processing {denoise webrtc}})})\n";
+        let parsed: FileFormat = facet_styx::from_str(styx).expect("parse partial processing");
+        assert_eq!(
+            parsed.mixes[0].sources[0].processing,
+            Some(crate::proto::VoiceProcessing::light())
+        );
     }
 
     #[test]

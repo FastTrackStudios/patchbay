@@ -148,6 +148,7 @@ fn shot_mix() -> patchbay::proto::MixConfig {
             gain_db: -6.0,
             muted: false,
             exclusive: false,
+            processing: None,
         }],
         outputs: vec![MixOutputConfig::new("BuiltInSpeakerDevice")],
         enabled: Some(false),

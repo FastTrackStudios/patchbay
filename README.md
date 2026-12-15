@@ -377,6 +377,31 @@ setting. Toggle it on the source strip, or:
 patchbay mix add-source Stream app:Brave --exclusive
 ```
 
+An `input:` source (a microphone) can be **voice-processed** before it
+is mixed: echo cancellation against what the Mac plays (WebRTC AEC3, so a
+call can run on speakers instead of headphones), denoise (`DeepFilterNet` 3,
+or WebRTC's lighter suppressor) and auto gain (WebRTC AGC2). This is for
+a call app whose own filters are off so music passes through cleanly:
+Patchbay cleans the mic instead. Other sources are never touched. Use
+the **voice** chip on the source strip, or:
+
+```
+patchbay mix create Voice --source 'input:Insta360 Link 2 Pro@0:0,0:1' --output Voice --process voice
+patchbay mix process Voice 1 voice         # on an existing source (1-based)
+patchbay mix process Voice 1 voice-light   # WebRTC's denoiser: less latency
+patchbay mix process Voice 1 off
+```
+
+The echo reference is everything the Mac plays except Patchbay itself
+(`--echo-reference <app>` cancels one app only). The voice is processed
+as mono, the average of the channels the source's map reads, and is sent
+to every mix channel the map feeds. It runs on its own thread, so the
+mix's audio thread still only sums. It adds about 53 ms with
+`DeepFilterNet`, or 23 ms with `voice-light`, at 48 kHz with 512-frame
+buffers, and uses about 2% of one Apple Silicon core. `mix show` gives
+the live figures. `DeepFilterNet` needs a 48 kHz mix; at other rates the
+source falls back to WebRTC's denoiser and says so.
+
 Into a DAW that opens one device, either point it at a Patchbay
 **aggregate** (`Galaxy32 + Patchbay`, so app audio arrives as extra
 inputs after the interface's own), or loop spare interface playback

@@ -45,6 +45,6 @@ pub use node::{AppInfo, HostNode, NodeDirection, NodeKind, PortCounts, PortDirec
 pub use plan::{diff_nodes, validate_link};
 pub use snapshot::HostSnapshot;
 pub use virtual_device::{
-    AppSelector, ChannelMap, ChannelPair, MonitorSpec, SourceKind, SourceSpec, TapMute,
-    VirtualDeviceSpec, bundle_matches, parent_bundle,
+    AppSelector, ChannelMap, ChannelPair, Denoise, EchoReference, MonitorSpec, SourceKind,
+    SourceSpec, TapMute, VirtualDeviceSpec, VoiceSpec, bundle_matches, parent_bundle,
 };

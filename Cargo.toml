@@ -88,6 +88,25 @@ thiserror = "2.0"
 tokio = { version = "1.48", features = ["full"] }
 tracing = { version = "0.1", features = ["std"] }
 vox = { version = "0.10.0-rc.5", default-features = false, features = ["runtime"] }
+# Voice processing of mix sources (patchbay::voice). rtrb: the lock-free
+# SPSC rings between a mix's IO thread and its voice worker.
+rtrb = "0.4"
+# WebRTC's audio processing (AEC3 echo cancellation, noise suppression,
+# AGC2) as pure Rust: no C++/meson build in CI. BSD-3-Clause.
+sonora = "0.3"
+# DeepFilterNet 3, with its model bundled (MIT/Apache-2.0, weights
+# included). From git: the crates.io release (0.2.5, 2022) predates tract
+# inference and the bundled model.
+deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", rev = "7b14b895fe7fc42cab72b4a4c1e49c982bd6404b", default-features = false, features = ["tract", "default-model"] }
+# deep_filter's own versions, pinned: it asks for tract `^0.21.4` and
+# ndarray 0.15, but tract 0.21.6 renamed `symbol_table` and 0.21.7 moved to
+# ndarray 0.16, so anything newer than 0.21.4 does not build. Drop the tract
+# pins when deep_filter moves on.
+ndarray = "0.15"
+tract-core = "=0.21.4"
+tract-hir = "=0.21.4"
+tract-onnx = "=0.21.4"
+tract-pulse = "=0.21.4"
 vox-core = { version = "0.10.0-rc.5" }
 vox-types = { version = "0.10.0-rc.5" }
 vox-websocket = { version = "0.10.0-rc.5" }
@@ -271,3 +290,28 @@ as_conversions = "deny"
 # core and the DSP crates are unusable at opt-level 0 (~10-50x slower,
 # xruns), so dependencies build at release opt in dev while the thin
 # app/UI workspace crates stay at light opt for fast rebuilds.
+
+# deep_filter's tract 0.21.4 trips its own debug assertions while compiling
+# the bundled DeepFilterNet model ("running pass codegen"): the model only
+# loads in builds without them. Release builds are unaffected; this keeps
+# dev builds and `cargo test` loading it. Drop with the tract pins.
+[profile.dev.package.deep_filter]
+debug-assertions = false
+[profile.dev.package.tract-core]
+debug-assertions = false
+[profile.dev.package.tract-data]
+debug-assertions = false
+[profile.dev.package.tract-hir]
+debug-assertions = false
+[profile.dev.package.tract-linalg]
+debug-assertions = false
+[profile.dev.package.tract-nnef]
+debug-assertions = false
+[profile.dev.package.tract-onnx]
+debug-assertions = false
+[profile.dev.package.tract-onnx-opl]
+debug-assertions = false
+[profile.dev.package.tract-pulse]
+debug-assertions = false
+[profile.dev.package.tract-pulse-opl]
+debug-assertions = false
