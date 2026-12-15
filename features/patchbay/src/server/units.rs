@@ -23,8 +23,14 @@ pub(crate) const MANAGED_UNITS: &[(&str, &str)] = &[
         "antelope-manager-server.service",
         "Antelope Manager Server (Galaxy32)",
     ),
-    ("ua-mixer-daemon.service", "UA mixer daemon (/dev/ua_apollo0)"),
-    ("ua-mixer-daemon@1.service", "UA mixer daemon (/dev/ua_apollo1)"),
+    (
+        "ua-mixer-daemon.service",
+        "UA mixer daemon (/dev/ua_apollo0)",
+    ),
+    (
+        "ua-mixer-daemon@1.service",
+        "UA mixer daemon (/dev/ua_apollo1)",
+    ),
 ];
 
 /// One `systemctl show` for all managed units; missing units report
