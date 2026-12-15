@@ -53,7 +53,14 @@ const RESHAPE_ROOT: &[&str] = &[
 /// Properties whose change reshapes a unit's params: a Mic/Line/Dante
 /// switch or a Hi-Z jack changes which preamp controls are `enabled`, a
 /// link pairs strips.
-const RESHAPE_LEAF: &[&str] = &["IOType", "Stereo", "HiZ", "Active", "CueBusCount"];
+const RESHAPE_LEAF: &[&str] = &[
+    "IOType",
+    "Stereo",
+    "HiZ",
+    "Active",
+    "CueBusCount",
+    "TOSLink",
+];
 
 /// Adapter tuning.
 #[derive(Debug, Clone)]
@@ -208,6 +215,25 @@ fn invalid(target: &str, reason: impl Into<String>) -> DeviceError {
     }
 }
 
+/// Read the root: its properties, and each of its own branches
+/// (`openapollo`, `dante`, `pluginscenes`, …) recursively; the units and
+/// the I/O matrix are read on their own. A branch the engine refuses is
+/// left out.
+async fn read_root(client: &Client) -> Result<(Node, u64)> {
+    let (mut root, seq) = client.get_node_seq("/").await?;
+    for (key, branch) in &mut root.children {
+        if params::NOT_ENGINE.contains(&key.as_str()) {
+            continue;
+        }
+        match client.get_tree(&format!("/{key}")).await {
+            Ok(tree) => *branch = tree,
+            Err(ApolloError::Refused { .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((root, seq))
+}
+
 /// Read a unit: the root's properties, the device subtree and (when this
 /// unit carries it) the I/O matrix, concurrently.
 async fn read_unit(
@@ -218,7 +244,7 @@ async fn read_unit(
 ) -> Result<Read> {
     let device_path = format!("/devices/{index}");
     let (root, devices, device) = tokio::join!(
-        client.get_node_seq("/"),
+        read_root(client),
         client.get_node_seq("/devices"),
         client.get_tree_seq(&device_path),
     );

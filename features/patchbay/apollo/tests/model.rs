@@ -103,7 +103,7 @@ fn params_take_kind_range_and_choices_from_each_property() {
     // Read only: what the engine marks readonly or not enabled now.
     assert!(!def(defs, "input/1/active").writable);
     assert!(
-        !def(defs, "input/1/preamp/48v").writable,
+        !def(defs, "input/1/preamp/phantom").writable,
         "+48V is off on a Dante input"
     );
     assert!(!def(defs, "device/online").writable);
@@ -272,4 +272,123 @@ fn the_io_matrix_is_a_router() {
     let p = build_params(&oa, 0, oa.at("devices/0").unwrap());
     assert!(p.defs.iter().any(|d| d.path == "monitor/level"));
     assert!(p.defs.len() > 500, "{}", p.defs.len());
+}
+
+/// Every property's UA path in `node` and below, minus what is not a
+/// param: meters, the scene lists, the router, `…Tapered`, `Type`.
+fn tree_props(node: &Node, ua: &str, out: &mut Vec<String>) {
+    for name in node.properties.keys() {
+        let skipped = name == "Type"
+            || name == "MeterPulse"
+            || name.ends_with("Tapered")
+            || name.starts_with("Meter");
+        if !skipped {
+            out.push(format!("{ua}/{name}"));
+        }
+    }
+    for (key, child) in &node.children {
+        let not_params = [
+            "meters",
+            "scenes",
+            "asioinputs",
+            "asiooutputs",
+            "inputroutes",
+            "outputroutes",
+        ];
+        if not_params.contains(&key.as_str()) || (ua.is_empty() && key == "devices") {
+            continue;
+        }
+        tree_props(child, &format!("{ua}/{key}"), out);
+    }
+}
+
+#[test]
+fn every_property_the_tree_holds_is_a_param() {
+    for fixture in [UA_X16D_X4, OA_TWINX, OA_X16D] {
+        let root = tree(fixture);
+        let device = root.at("devices/0").unwrap();
+        let p = build_params(&root, 0, device);
+        let mapped: std::collections::HashSet<&str> =
+            p.defs.iter().map(|d| d.ua.as_str()).collect();
+        let mut want = Vec::new();
+        tree_props(&root, "", &mut want);
+        tree_props(device, "/devices/0", &mut want);
+        let missing: Vec<&String> = want
+            .iter()
+            .filter(|u| !mapped.contains(u.as_str()))
+            .collect();
+        assert!(missing.is_empty(), "unmapped: {missing:?}");
+        // One path per param.
+        let mut paths: Vec<&str> = p.defs.iter().map(|d| d.path.as_str()).collect();
+        let n = paths.len();
+        paths.sort_unstable();
+        paths.dedup();
+        assert_eq!(paths.len(), n);
+    }
+}
+
+#[test]
+fn the_common_controls_have_friendly_paths() {
+    let oa = tree(OA_TWINX);
+    let p = build_params(&oa, 0, oa.at("devices/0").unwrap());
+    let defs = &p.defs;
+
+    let phantom = def(defs, "input/1/preamp/phantom");
+    assert_eq!(phantom.ua, "/devices/0/inputs/0/preamps/0/48V");
+    assert!(phantom.disruptive, "+48V needs --allow-disruptive");
+    assert_eq!(
+        def(defs, "input/1/preamp/gain").ua,
+        "/devices/0/inputs/0/preamps/0/Gain"
+    );
+    assert!(!def(defs, "input/1/preamp/gain").disruptive);
+    assert_eq!(
+        def(defs, "input/1/preamp/hiz").ua,
+        "/devices/0/inputs/0/preamps/0/HiZ"
+    );
+
+    assert_eq!(def(defs, "talkback/on").ua, "/TalkbackOn");
+    assert_eq!(def(defs, "cue/count").ua, "/CueBusCount");
+    assert!(def(defs, "cue/count").disruptive);
+    assert_eq!(
+        def(defs, "cue/1/post_fader").ua,
+        "/devices/0/HP1SendPostFader"
+    );
+    let buffer = def(defs, "clock/buffer_size");
+    assert!(buffer.disruptive);
+    assert_eq!(buffer.label, "clock buffer size (samples)");
+    assert!(def(defs, "digital/toslink").disruptive);
+    assert_eq!(def(defs, "dante/latency").label, "dante latency (µs)");
+
+    // The rest of the tree, under the path its place gives it.
+    let safe = def(defs, "input/1/solo_safe");
+    assert_eq!(safe.ua, "/devices/0/inputs/0/SoloSafe");
+    assert!(safe.writable);
+    assert_eq!(def(defs, "engine/tempo").label, "engine tempo (BPM)");
+    // Engine-owned and command properties are read only.
+    assert!(!def(defs, "engine/serial_number").writable);
+    assert!(
+        !def(defs, "engine/sleep").writable,
+        "a write sleeps the unit"
+    );
+    assert!(!def(defs, "input/1/send/1/id").writable);
+}
+
+#[test]
+fn numbers_that_are_not_levels_go_as_text() {
+    let oa = tree(OA_TWINX);
+    let p = build_params(&oa, 0, oa.at("devices/0").unwrap());
+    let freq = def(&p.defs, "monitor/bass_mgr_x_over_freq");
+    assert_eq!(freq.kind(), ParamKind::Text);
+    assert_eq!(freq.label, "monitor bass mgr x over freq (Hz)");
+    assert_eq!(p.values[&freq.path], ParamValue::Text("80".into()));
+    assert_eq!(
+        freq.encode(&ParamValue::Text("95.5 Hz".into())).unwrap(),
+        serde_json::json!(95.5)
+    );
+    assert!(freq.encode(&ParamValue::Text("200".into())).is_err());
+    assert!(freq.encode(&ParamValue::Text("loud".into())).is_err());
+    assert!(confirms(
+        &ParamValue::Text("95.5 Hz".into()),
+        &ParamValue::Text("95.5".into())
+    ));
 }

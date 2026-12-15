@@ -203,17 +203,36 @@ family.rs   ApolloFamily: endpoints, unit choice and claims
   id 1), so the entry's name stands in, as for the TF. With several units
   on one engine the root `SerialNumber` is ambiguous and `DeviceHwID` is
   used.
-- **Params**, 1-based: `input/<n>/{name,level,pan,mute,solo,stereo,io_type,active}`,
-  `input/<n>/preamp/{gain,48v,pad,low_cut,phase,hiz}`,
-  `input/<n>/send/<s>/{name,level,pan,mute}`, `aux/<n>/{name,level,mute,mono}`
-  (+ sends), `output/<n>/{name,io_type,active,source,mirror,mono,mute}`,
+- **Params**, 1-based. The common controls have friendly paths:
+  `input/<n>/{name,level,pan,mute,solo,stereo,io_type,active,front_selected}`
+  (`io_type` is the Mic/Line/Dante input select),
+  `input/<n>/preamp/{gain,phantom,pad,low_cut,phase,hiz}`,
+  `input/<n>/send/<s>/{name,level,pan,mute}` (sends to AUX 1-2 then CUE
+  1-4), `aux/<n>/{name,level,mute,mono}` (+ sends),
+  `output/<n>/{name,io_type,active,source,mirror,mono,mute}`,
   `monitor/{name,level,mute,dim,mono,source,dim_amount,alt}`,
-  `device/{name,model,online}`, `clock/{source,sample_rate,locked}`,
-  `delay_comp`, `engine/version`. Kinds, ranges and options come from the
-  property's own description; `readonly` or `enabled: false` (e.g. +48V
-  with a Hi-Z jack in) is read only. Levels are written in dB, never the
-  `…Tapered` 0..1 companions. `clock/source`, `clock/sample_rate` and
-  `delay_comp` are **disruptive**. The text `default` is refused (the
+  `device/{name,model,online,24db_mode}`,
+  `clock/{source,sample_rate,buffer_size,locked}`, `delay_comp`,
+  `talkback/{on,master,mic,in_monitor}`, `cue/count`,
+  `cue/<n>/post_fader`, `meters/{clip_hold,peak_hold,post_fader}`,
+  `digital/toslink`, `dante/latency`, `engine/version`. **Everything
+  else in the tree** is a param too, under the path its place gives it:
+  collections singular and 1-based, names in snake case
+  (`input/4/solo_safe`, `input/1/preamp/preamp_input_knob_steps`,
+  `monitor/alt_mon_trim`, `device/bass_mgr_enable`,
+  `engine/openapollo/pipewire/force_quantum`); a path two properties would
+  share falls back to the raw name. Not params: meters, the `…Tapered`
+  0..1 companions (levels are written in dB), node `Type` tags, and the
+  I/O matrix (the router). Kinds, ranges and options come from the
+  property's own description; a number that isn't a level (Hz, BPM, %)
+  is text in and out, its unit in the label. `readonly` or
+  `enabled: false` (e.g. +48V with a Hi-Z jack in) is read only, and so
+  is what the engine owns (identity, capabilities, loads, status) and
+  every property whose write is an action (session, snapshot, preset,
+  scene, undo, sleep). **Disruptive** (writes need `--allow-disruptive`):
+  clock source, sample rate, buffer size, delay compensation, cue count,
+  TOSLink format, Dante latency, +24 dB mode, the PipeWire overrides,
+  sample-rate conversion, and +48V. The text `default` is refused (the
   daemon reads it as "reset").
 - **Router: the I/O matrix**, on the engine's first unit only (on a
   multi-unit engine it is the engine's). `DAW_IN` (one channel per
