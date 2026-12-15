@@ -14,8 +14,36 @@ use architect::host::WebBundle;
 use dioxus::prelude::*;
 use patchbay::server::{EngineOptions, IfTaken};
 
+/// How this process was started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// The window, over this machine's engine (started here if none runs).
+    Window,
+    /// `--tray`: the tray item; the window opens from it. Joins the engine
+    /// only. `--show` also opens the window at start.
+    Tray { show: bool },
+}
+
+impl Mode {
+    fn from_args() -> Self {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.iter().any(|a| a == "--tray") {
+            Self::Tray {
+                show: args.iter().any(|a| a == "--show"),
+            }
+        } else {
+            Self::Window
+        }
+    }
+}
+
+/// Set once in tray mode, before the engine is first asked for.
+static TRAY_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "linux")]
+pub mod tray;
 
 /// The staged web bundle, compiled into the binary (`just
 /// patchbay-web-stage` copies the dx web build into `web-dist/`).
@@ -67,6 +95,13 @@ fn web_bundle() -> Option<WebBundle> {
 /// waited for, never doubled.
 fn engine_options() -> EngineOptions {
     let mut opts = EngineOptions::machine();
+    if TRAY_MODE.load(std::sync::atomic::Ordering::Acquire) {
+        // The engine is the `patchbay` service's: join it, never start
+        // one, and say "offline" while it is down.
+        opts.join_only = true;
+        opts.if_taken = IfTaken::Fail;
+        return opts;
+    }
     opts.web = web_bundle();
     opts.if_taken = IfTaken::RunUnserved;
     // macOS privacy permissions belong to Patchbay.app: the app answers
@@ -82,6 +117,26 @@ fn engine_options() -> EngineOptions {
 }
 
 pub fn main() -> ExitCode {
+    let mode = Mode::from_args();
+
+    // A tray already runs in this session: it opens its window (a plain
+    // launch) or nothing (a second tray), and this launch ends.
+    #[cfg(target_os = "linux")]
+    {
+        let ask = match mode {
+            Mode::Window | Mode::Tray { show: true } => tray::instance::Ask::Show,
+            Mode::Tray { show: false } => tray::instance::Ask::Nothing,
+        };
+        if tray::instance::hand_off(ask) {
+            return ExitCode::SUCCESS;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    if matches!(mode, Mode::Tray { .. }) {
+        eprintln!("fts-patchbay --tray is Linux only (a StatusNotifierItem)");
+        return ExitCode::FAILURE;
+    }
+
     // Patchbay.app from Finder: cwd `/`, bare PATH, no stdout. Fix up
     // before any thread exists.
     #[cfg(target_os = "macos")]
@@ -122,6 +177,12 @@ pub fn main() -> ExitCode {
     // A WebView is a browser: preferences in `localStorage`, the system
     // scheme followed, the page's chrome painted.
     patchbay::home::configure_page(crate::page::browser);
+
+    #[cfg(target_os = "linux")]
+    if let Mode::Tray { show } = mode {
+        return run_tray(show);
+    }
+
     match patchbay::home::engine_blocking() {
         Ok(engine) => tracing::info!(mode = ?engine.mode(), "patchbay engine ready"),
         Err(e) => {
@@ -141,6 +202,75 @@ pub fn main() -> ExitCode {
         )
         .launch(App);
     ExitCode::SUCCESS
+}
+
+/// Tray mode: claim the session's tray, put the item on the bus, and run
+/// the window's loop with the window hidden until the tray opens it.
+#[cfg(target_os = "linux")]
+fn run_tray(show: bool) -> ExitCode {
+    TRAY_MODE.store(true, std::sync::atomic::Ordering::Release);
+    if let Err(e) = tray::instance::claim(|ask| {
+        if ask == tray::instance::Ask::Show {
+            tray::ask_ui(tray::UiAsk::Show);
+        }
+    }) {
+        eprintln!("patchbay tray: {e}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = tray::start() {
+        eprintln!("patchbay tray: {e}");
+        return ExitCode::FAILURE;
+    }
+    tracing::info!("patchbay tray: on the bus");
+    if show {
+        tray::ask_ui(tray::UiAsk::Show);
+    }
+
+    let window = dioxus::desktop::WindowBuilder::new()
+        .with_title("Patchbay")
+        .with_visible(false)
+        .with_inner_size(dioxus::desktop::tao::dpi::LogicalSize::new(1480.0, 940.0));
+    dioxus::LaunchBuilder::new()
+        .with_cfg(
+            dioxus::desktop::Config::new()
+                .with_window(window)
+                .with_menu(None)
+                // Closing the window hides it; the tray keeps the process.
+                .with_close_behaviour(dioxus::desktop::WindowCloseBehaviour::WindowHides)
+                .with_exits_when_last_window_closes(false),
+        )
+        .launch(TrayWindow);
+    ExitCode::SUCCESS
+}
+
+/// The tray's window: nothing is drawn (and no engine link is held) until
+/// the tray first opens it; then [`Home`](patchbay::home::Home), as the
+/// plain window draws.
+#[cfg(target_os = "linux")]
+#[component]
+fn TrayWindow() -> Element {
+    let mut opened = use_signal(|| false);
+    use_future(move || async move {
+        let Some(mut asks) = tray::take_ui_asks() else {
+            return;
+        };
+        while let Some(ask) = asks.recv().await {
+            match ask {
+                tray::UiAsk::Show => {
+                    opened.set(true);
+                    let window = dioxus::desktop::window();
+                    window.set_visible(true);
+                    window.set_minimized(false);
+                    window.set_focus();
+                }
+            }
+        }
+    });
+    if opened() {
+        rsx! { patchbay::home::Home {} }
+    } else {
+        rsx! {}
+    }
 }
 
 /// The window: Patchbay over this machine's engine. When this app joined

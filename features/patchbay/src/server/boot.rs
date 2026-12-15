@@ -88,6 +88,12 @@ pub struct EngineOptions {
     pub if_taken: IfTaken,
     /// How long to keep trying to join a holder that does not answer yet.
     pub join_deadline: Duration,
+    /// Only ever join an engine that runs elsewhere; never start one here.
+    /// A free port is [`EngineError::Offline`] and a holder that is not
+    /// Patchbay is [`EngineError::AddressTaken`], whatever `if_taken`
+    /// says. The tray (`fts-patchbay --tray`) and its window use this: the
+    /// engine is the `patchbay` service's.
+    pub join_only: bool,
 }
 
 impl EngineOptions {
@@ -104,6 +110,7 @@ impl EngineOptions {
             discover_peers: crate::lan::enabled(),
             if_taken: IfTaken::Fail,
             join_deadline: JOIN_DEADLINE,
+            join_only: false,
         }
     }
 
@@ -171,6 +178,15 @@ pub enum EngineError {
         /// The listen address.
         addr: String,
         /// What the last join attempt said.
+        detail: String,
+    },
+    /// Nothing serves the address, and this process only joins
+    /// ([`EngineOptions::join_only`]): the engine is offline.
+    #[error("no Patchbay engine is running at {addr} ({detail})")]
+    Offline {
+        /// The listen address.
+        addr: String,
+        /// What the connection attempt said.
         detail: String,
     },
     /// The in-process clients could not be set up.
@@ -328,6 +344,12 @@ async fn start_or_attach_here(opts: EngineOptions) -> Result<Engine, EngineError
     // Port 0 is any free port (a phone's engine, `patchbay-ios`): no
     // engine can be waiting there to be joined, so take one at once.
     if crate::server::net::port_of(&opts.addr) == 0 {
+        if opts.join_only {
+            return Err(EngineError::Offline {
+                addr: opts.addr,
+                detail: "port 0 names no engine to join".to_owned(),
+            });
+        }
         let listener = tokio::net::TcpListener::bind(&opts.addr)
             .await
             .map_err(|e| EngineError::AddressTaken {
@@ -343,6 +365,18 @@ async fn start_or_attach_here(opts: EngineOptions) -> Result<Engine, EngineError
             Ok(engine) => return Ok(engine),
             // Free: take the port before creating the backend, so a loser
             // of a race never opens a second PipeWire connection.
+            Err(Join::Refused(why)) if opts.join_only => {
+                return Err(EngineError::Offline {
+                    addr: opts.addr,
+                    detail: why,
+                });
+            }
+            Err(Join::NotPatchbay(why)) if opts.join_only => {
+                return Err(EngineError::AddressTaken {
+                    addr: opts.addr,
+                    detail: why,
+                });
+            }
             Err(Join::Refused(why)) => match tokio::net::TcpListener::bind(&opts.addr).await {
                 Ok(listener) => return run_here(opts, Some(listener)).await,
                 // Lost the race: the winner is bringing its backend up.

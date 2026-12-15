@@ -112,6 +112,12 @@ required-features = ["native"]
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 web-sys = { workspace = true, features = ["Window", "Location"], optional = true }
 
+# Tray mode (`fts-patchbay --tray`, src/desktop/tray): the
+# StatusNotifierItem and its dbusmenu, over zbus on the engine runtime.
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", default-features = false, features = ["tokio"] }
+futures-util = { workspace = true }
+
 # Patchbay.app glue (src/desktop/macos.rs): permission prompts, log redirect.
 [target.'cfg(target_os = "macos")'.dependencies]
 patchbay = { workspace = true, features = ["server", "tcc-spi"] }
