@@ -77,7 +77,7 @@ fn print_unit(snap: &DeviceSnapshot) {
             format!(
                 "  preamp {} dB 48V {} pad {} ø {}",
                 value(snap, &format!("{base}/preamp/gain")),
-                value(snap, &format!("{base}/preamp/48v")),
+                value(snap, &format!("{base}/preamp/phantom")),
                 value(snap, &format!("{base}/preamp/pad")),
                 value(snap, &format!("{base}/preamp/phase")),
             )

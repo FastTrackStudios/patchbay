@@ -156,10 +156,10 @@ async fn a_write_is_read_back_and_announced() {
     // A Hi-Z jack is in: the engine says +48V is not available (`enabled:
     // false`), so it is read only.
     assert_eq!(
-        a.set_param("input/1/preamp/48v", ParamValue::Toggle(false))
+        a.set_param("input/1/preamp/phantom", ParamValue::Toggle(false))
             .await
             .unwrap_err(),
-        DeviceError::ReadOnly("input/1/preamp/48v".into())
+        DeviceError::ReadOnly("input/1/preamp/phantom".into())
     );
     a.set_param("output/6/source", ParamValue::Enum(2))
         .await

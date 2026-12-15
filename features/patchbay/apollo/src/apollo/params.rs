@@ -6,25 +6,36 @@
 //! | patchbay path | UA property (under `/devices/<d>`) |
 //! |---|---|
 //! | `input/<n>/{name,level,pan,mute,solo,stereo,io_type,active}` | `inputs/<n-1>/{Name,FaderLevel,Pan,Mute,Solo,Stereo,IOType,Active}` |
-//! | `input/<n>/preamp/{gain,48v,pad,low_cut,phase,hiz}` | `inputs/<n-1>/preamps/0/{Gain,48V,Pad,LowCut,Phase,HiZ}` |
+//! | `input/<n>/front_selected` | `inputs/<n-1>/SelectedOnFront` (the strip the front panel's knob drives) |
+//! | `input/<n>/preamp/{gain,phantom,pad,low_cut,phase,hiz}` | `inputs/<n-1>/preamps/0/{Gain,48V,Pad,LowCut,Phase,HiZ}` (`phantom` is disruptive) |
 //! | `input/<n>/send/<s>/{name,level,pan,mute}` | `inputs/<n-1>/sends/<s-1>/{Name,Gain,Pan,Bypass}` |
 //! | `aux/<n>/{name,level,mute,mono}`, `aux/<n>/send/<s>/…` | `auxs/<n-1>/{Name,FaderLevel,Mute,MixToMono}`, `…/sends/…` |
 //! | `output/<n>/{name,io_type,active,source,mirror,mono,mute}` | `outputs/<n-1>/{Name,IOType,Active,MixInSource,OutputDestination,MixToMono,Mute}` |
 //! | `monitor/{name,level,mute,dim,mono,source}` | the output whose `IOType` is `Monitor`: `{Name,CRMonitorLevel,Mute,DimOn,MixToMono,MixInSource}` |
 //! | `monitor/{dim_amount,alt}` | `DimAttenuation`, `AltMonSelection` |
 //! | `device/{name,model,online}` | `DeviceName`, `DeviceTypeID`, `DeviceOnline` |
-//! | `clock/{source,sample_rate}` (disruptive), `clock/locked` | root `/ClockSource`, `/SampleRate`, `/ClockLocked` |
+//! | `clock/{source,sample_rate,buffer_size}` (disruptive), `clock/locked` | root `/ClockSource`, `/SampleRate`, `/BufferSize`, `/ClockLocked` |
+//! | `talkback/{on,master,mic,in_monitor}` | root `/TalkbackOn`, `/TalkbackMaster`, `/TalkbackMicSelect`, `/TalkbackInPhysicalCR` |
+//! | `cue/count` (disruptive), `cue/<n>/post_fader` | root `/CueBusCount`; `HP<n>SendPostFader` |
+//! | `meters/{clip_hold,peak_hold,post_fader}` | root `/ClipHold`, `/PeakHold`, `/PostFaderMetering` |
+//! | `digital/toslink` (disruptive), `dante/latency` (disruptive), `device/24db_mode` (disruptive) | `TOSLink`; root `/DanteDeviceLatency`, `/Enable24dBMode` |
 //! | `delay_comp` (disruptive) | root `/MaxDelayComp` |
 //! | `engine/version` | root `/Version` |
+//!
+//! Everything else in the tree comes through [`super::generic`]: each
+//! remaining property under the path its place in the tree gives it
+//! (`input/4/solo_safe`, `monitor/alt_mon_trim`, `device/bass_mgr_enable`,
+//! `engine/openapollo/pipewire/force_quantum`).
 //!
 //! Levels are written as dB (`FaderLevel`, `Gain`, `CRMonitorLevel`),
 //! never the `…Tapered` 0..1 companions Console drags.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use patchbay::device::{ParamKind, ParamValue};
 use serde_json::Value;
 
+use crate::apollo::generic::{self, At, policy};
 use crate::protocol::tree::{Choice, Node, Prop};
 
 /// How a property's values map onto a patchbay param.
@@ -52,6 +63,15 @@ pub enum Codec {
     },
     /// Free text.
     Text,
+    /// A number that isn't a level (a frequency, a tempo, a load),
+    /// shown and written as text: the core has no float kind. Its unit
+    /// is in the label.
+    Number {
+        /// Inclusive minimum, when the engine gives one.
+        min: Option<f64>,
+        /// Inclusive maximum, when the engine gives one.
+        max: Option<f64>,
+    },
 }
 
 /// Which codec a mapped property wants.
@@ -101,7 +121,7 @@ impl ParamDef {
                 min: *min,
                 max: *max,
             },
-            Codec::Text => ParamKind::Text,
+            Codec::Text | Codec::Number { .. } => ParamKind::Text,
         }
     }
 
@@ -148,6 +168,7 @@ pub fn decode(codec: &Codec, v: &Value) -> Option<ParamValue> {
             .as_i64()
             .or_else(|| v.as_f64().and_then(f64_to_i64))
             .map(ParamValue::Int),
+        Codec::Number { .. } => v.as_f64().map(|f| ParamValue::Text(number_text(f))),
         Codec::Text => Some(ParamValue::Text(match v {
             Value::String(s) => s.clone(),
             Value::Null => String::new(),
@@ -156,8 +177,14 @@ pub fn decode(codec: &Codec, v: &Value) -> Option<ParamValue> {
     }
 }
 
+/// A number as text (`120`, `12.5`: `Display` drops a whole number's
+/// fraction).
+fn number_text(f: f64) -> String {
+    f.to_string()
+}
+
 /// A whole number held as `f64`, as an `i64`.
-fn f64_to_i64(f: f64) -> Option<i64> {
+pub(super) fn f64_to_i64(f: f64) -> Option<i64> {
     let r = f.round();
     // Exact for every integer the engine uses (|n| < 2^53).
     if r.is_finite() && r.abs() < 9_007_199_254_740_992.0 {
@@ -226,18 +253,46 @@ pub fn encode(codec: &Codec, v: &ParamValue) -> Result<Value, String> {
             }
             Ok(Value::String(s.clone()))
         }
+        (Codec::Number { min, max }, ParamValue::Text(s)) => {
+            let f = parse_number(s)?;
+            let below = min.is_some_and(|m| f < m);
+            let above = max.is_some_and(|m| f > m);
+            if below || above {
+                let (lo, hi) = (
+                    min.unwrap_or(f64::NEG_INFINITY),
+                    max.unwrap_or(f64::INFINITY),
+                );
+                return Err(format!("{f} is outside {lo}..={hi}"));
+            }
+            number(f)
+        }
         (codec, v) => Err(format!("a {v:?} doesn't fit a {codec:?} param")),
     }
 }
 
+/// A number written as text, a trailing unit allowed (`120`, `95.5 Hz`).
+fn parse_number(s: &str) -> Result<f64, String> {
+    let digits = s.split_whitespace().next().unwrap_or_default();
+    digits
+        .parse::<f64>()
+        .ok()
+        .filter(|f| f.is_finite())
+        .ok_or_else(|| format!("expected a number, got {s:?}"))
+}
+
 /// Whether `got` (read back) confirms `want` (written): levels within
 /// half a dB (the hardware takes whole-dB preamp gain), pans within 1 %,
-/// everything else exactly.
+/// numbers written as text as numbers, everything else exactly.
 #[must_use]
 pub fn confirms(want: &ParamValue, got: &ParamValue) -> bool {
     match (want, got) {
         (ParamValue::Level(a), ParamValue::Level(b)) => (a - b).abs() <= 0.5,
         (ParamValue::Pan(a), ParamValue::Pan(b)) => (a - b).abs() <= 0.01,
+        // A number written as text (`95.5 Hz`) reads back bare (`95.5`).
+        (ParamValue::Text(a), ParamValue::Text(b)) => match (parse_number(a), parse_number(b)) {
+            (Ok(x), Ok(y)) => (x - y).abs() < 1e-6,
+            _ => a == b,
+        },
         (a, b) => a == b,
     }
 }
@@ -274,11 +329,6 @@ pub struct Params {
     pub values: HashMap<String, ParamValue>,
 }
 
-struct Builder {
-    out: Params,
-    seen_ua: std::collections::HashSet<String>,
-}
-
 /// One property to map: (patchbay leaf, UA property, hint).
 type Leaf = (&'static str, &'static str, Hint);
 
@@ -291,11 +341,12 @@ const STRIP: &[Leaf] = &[
     ("stereo", "Stereo", Hint::Toggle),
     ("io_type", "IOType", Hint::Choice),
     ("active", "Active", Hint::Toggle),
+    ("front_selected", "SelectedOnFront", Hint::Toggle),
 ];
 
 const PREAMP: &[Leaf] = &[
     ("gain", "Gain", Hint::Level),
-    ("48v", "48V", Hint::Toggle),
+    ("phantom", "48V", Hint::Toggle),
     ("pad", "Pad", Hint::Toggle),
     ("low_cut", "LowCut", Hint::Toggle),
     ("phase", "Phase", Hint::Toggle),
@@ -335,95 +386,192 @@ const MONITOR: &[Leaf] = &[
     ("source", "MixInSource", Hint::Choice),
 ];
 
+/// The unit's own properties, by friendly path.
 const DEVICE: &[Leaf] = &[
     ("device/name", "DeviceName", Hint::Text),
     ("device/model", "DeviceTypeID", Hint::Text),
     ("device/online", "DeviceOnline", Hint::Toggle),
     ("monitor/dim_amount", "DimAttenuation", Hint::Int),
     ("monitor/alt", "AltMonSelection", Hint::Int),
+    ("digital/toslink", "TOSLink", Hint::Choice),
+    ("cue/1/post_fader", "HP1SendPostFader", Hint::Toggle),
+    ("cue/2/post_fader", "HP2SendPostFader", Hint::Toggle),
+    ("cue/3/post_fader", "HP3SendPostFader", Hint::Toggle),
+    ("cue/4/post_fader", "HP4SendPostFader", Hint::Toggle),
 ];
 
-/// Root properties: (path, property, hint, disruptive).
-const ROOT: &[(&str, &str, Hint, bool)] = &[
-    ("clock/source", "ClockSource", Hint::Choice, true),
-    ("clock/sample_rate", "SampleRate", Hint::Choice, true),
-    ("clock/locked", "ClockLocked", Hint::Toggle, false),
-    ("delay_comp", "MaxDelayComp", Hint::Choice, true),
-    ("engine/version", "Version", Hint::Text, false),
+/// The engine root's properties, by friendly path.
+const ROOT: &[Leaf] = &[
+    ("clock/source", "ClockSource", Hint::Choice),
+    ("clock/sample_rate", "SampleRate", Hint::Choice),
+    ("clock/buffer_size", "BufferSize", Hint::Choice),
+    ("clock/locked", "ClockLocked", Hint::Toggle),
+    ("delay_comp", "MaxDelayComp", Hint::Choice),
+    ("engine/version", "Version", Hint::Text),
+    ("talkback/on", "TalkbackOn", Hint::Toggle),
+    ("talkback/master", "TalkbackMaster", Hint::Int),
+    ("talkback/mic", "TalkbackMicSelect", Hint::Int),
+    ("talkback/in_monitor", "TalkbackInPhysicalCR", Hint::Toggle),
+    ("cue/count", "CueBusCount", Hint::Choice),
+    ("meters/clip_hold", "ClipHold", Hint::Choice),
+    ("meters/peak_hold", "PeakHold", Hint::Choice),
+    ("meters/post_fader", "PostFaderMetering", Hint::Toggle),
+    ("dante/latency", "DanteDeviceLatency", Hint::Int),
+    ("device/24db_mode", "Enable24dBMode", Hint::Toggle),
 ];
 
-/// Properties the engine owns: never written, whatever the tree says.
-const READ_ONLY: &[&str] = &[
-    "Active",
-    "DeviceTypeID",
-    "DeviceOnline",
-    "ClockLocked",
-    "Version",
-];
+/// Root children that aren't walked as engine params: the units (each
+/// its own device) and the I/O matrix (the router).
+pub(super) const NOT_ENGINE: &[&str] = &["devices", "inputroutes", "outputroutes"];
+
+/// One param about to be added.
+struct Entry<'a> {
+    path: String,
+    label: String,
+    ua: String,
+    codec: Codec,
+    prop: &'a Prop,
+}
+
+#[derive(Default)]
+struct Builder {
+    out: Params,
+    seen_ua: HashSet<String>,
+    seen_path: HashSet<String>,
+}
 
 impl Builder {
-    fn add(
-        &mut self,
-        path: String,
-        label: String,
-        ua: String,
-        prop: &Prop,
-        hint: Hint,
-        disruptive: bool,
-    ) {
-        let Some(codec) = codec(prop, hint) else {
-            return;
-        };
+    /// Add a param unless its UA property or its path is mapped
+    /// already; `false` when the path was taken (by another property).
+    fn add(&mut self, entry: Entry<'_>) -> bool {
         // One UA property, one param: the event map is keyed by it.
-        if !self.seen_ua.insert(ua.clone()) {
-            return;
+        if self.seen_ua.contains(&entry.ua) {
+            return true;
         }
-        let name = ua.rsplit('/').next().unwrap_or_default();
-        let writable = !prop.readonly && prop.enabled != Some(false) && !READ_ONLY.contains(&name);
+        if !self.seen_path.insert(entry.path.clone()) {
+            return false;
+        }
+        self.seen_ua.insert(entry.ua.clone());
+        let name = entry.ua.rsplit('/').next().unwrap_or_default();
         let def = ParamDef {
-            path,
-            label,
-            ua,
-            codec,
-            writable,
-            disruptive,
+            writable: !entry.prop.readonly
+                && entry.prop.enabled != Some(false)
+                && !policy::read_only(name),
+            disruptive: policy::disruptive(name),
+            path: entry.path,
+            label: entry.label,
+            ua: entry.ua,
+            codec: entry.codec,
         };
-        if let Some(v) = prop.value.as_ref().and_then(|v| def.decode(v)) {
+        if let Some(v) = entry.prop.value.as_ref().and_then(|v| def.decode(v)) {
             self.out.values.insert(def.path.clone(), v);
         }
         self.out.defs.push(def);
+        true
     }
 
-    fn leaves(&mut self, node: &Node, ua_base: &str, path_base: &str, what: &str, leaves: &[Leaf]) {
+    /// The curated leaves of one node.
+    fn leaves(&mut self, node: &Node, at: &At, leaves: &[Leaf]) {
         for (leaf, prop_name, hint) in leaves {
-            if let Some(prop) = node.prop(prop_name) {
-                self.add(
-                    format!("{path_base}/{leaf}"),
-                    format!("{what} {}", leaf.replace('_', " ")),
-                    format!("{ua_base}/{prop_name}"),
-                    prop,
-                    *hint,
-                    false,
-                );
+            let Some(prop) = node.prop(prop_name) else {
+                continue;
+            };
+            let Some(codec) = codec(prop, *hint) else {
+                continue;
+            };
+            let label = generic::labelled(
+                &format!("{} {}", at.what, leaf.replace('_', " ")),
+                prop_name,
+            );
+            self.add(Entry {
+                path: format!("{}/{leaf}", at.path),
+                label,
+                ua: format!("{}/{prop_name}", at.ua),
+                codec,
+                prop,
+            });
+        }
+    }
+
+    /// Curated properties of a node, each under a path of its own
+    /// (`ROOT`, `DEVICE`): (path, property, hint).
+    fn named(&mut self, node: &Node, ua_base: &str, table: &[Leaf]) {
+        for (path, prop_name, hint) in table {
+            let Some(prop) = node.prop(prop_name) else {
+                continue;
+            };
+            let Some(codec) = codec(prop, *hint) else {
+                continue;
+            };
+            self.add(Entry {
+                path: (*path).to_owned(),
+                label: generic::labelled(&path.replace(['/', '_'], " "), prop_name),
+                ua: format!("{ua_base}/{prop_name}"),
+                codec,
+                prop,
+            });
+        }
+    }
+
+    /// Every property of `node` (and below) no curated table took.
+    fn rest(&mut self, node: &Node, at: &At) {
+        for f in generic::walk(node, at) {
+            let Some(codec) = generic::codec(f.name, f.prop) else {
+                tracing::trace!(ua = %f.ua, ty = %f.prop.ty, "apollo: property of an unknown type");
+                continue;
+            };
+            let entry = |path: String| Entry {
+                path,
+                label: f.label.clone(),
+                ua: f.ua.clone(),
+                codec: codec.clone(),
+                prop: f.prop,
+            };
+            if !self.add(entry(f.path.clone())) {
+                self.add(entry(f.raw_path.clone()));
             }
         }
     }
 
-    fn sends(&mut self, node: &Node, ua_base: &str, path_base: &str, what: &str) {
+    fn sends(&mut self, node: &Node, at: &At) {
         let Some(sends) = node.child("sends") else {
             return;
         };
         for (i, send) in sends.indexed() {
             let n = i.saturating_add(1);
             let send_name = name_of(send).unwrap_or_else(|| format!("send {n}"));
-            self.leaves(
-                send,
-                &format!("{ua_base}/sends/{i}"),
-                &format!("{path_base}/send/{n}"),
-                &format!("{what} → {send_name}"),
-                SEND,
+            let send_at = At::new(
+                format!("{}/sends/{i}", at.ua),
+                format!("{}/send/{n}", at.path),
+                format!("{} → {send_name}", at.what),
             );
+            self.leaves(send, &send_at, SEND);
         }
+    }
+
+    fn input(&mut self, input: &Node, at: &At) {
+        self.leaves(input, at, STRIP);
+        if let Some(pre) = input.at("preamps/0") {
+            let pre_at = At::new(
+                format!("{}/preamps/0", at.ua),
+                format!("{}/preamp", at.path),
+                format!("{} preamp", at.what),
+            );
+            self.leaves(pre, &pre_at, PREAMP);
+        }
+        self.sends(input, at);
+        self.rest(input, at);
+    }
+
+    fn aux(&mut self, aux: &Node, at: &At) {
+        self.leaves(aux, at, AUX);
+        self.sends(aux, at);
+        self.rest(aux, at);
+    }
+
+    fn output(&mut self, output: &Node, at: &At, monitor: bool) {
+        self.leaves(output, at, if monitor { MONITOR } else { OUTPUT });
+        self.rest(output, at);
     }
 }
 
@@ -440,83 +588,81 @@ pub fn is_monitor(output: &Node) -> bool {
     output.prop("IOType").and_then(Prop::str) == Some("Monitor")
 }
 
-/// Map a unit's tree: `root` carries the root properties (clock, sample
-/// rate, version), `device` is `/devices/<index>` read recursively.
+/// Where item `i` of a device collection (`/devices/0/inputs`) sits:
+/// its UA path, its patchbay path (1-based), the words its labels start
+/// with.
+fn item_at(collection: &str, singular: &str, i: u32, node: &Node) -> At {
+    let n = i.saturating_add(1);
+    At::new(
+        format!("{collection}/{i}"),
+        format!("{singular}/{n}"),
+        name_of(node).unwrap_or_else(|| format!("{singular} {n}")),
+    )
+}
+
+/// Map a unit's tree into params.
+///
+/// `root` carries the root properties (clock, sample rate, version,
+/// talkback) and the engine's own branches (`openapollo`, `dante`,
+/// `pluginscenes`, …) read recursively; `device` is `/devices/<index>`
+/// read recursively.
+///
+/// The curated paths come first; everything else the tree holds follows
+/// under the path [`generic::walk`] gives it.
 #[must_use]
 pub fn build(root: &Node, index: u32, device: &Node) -> Params {
-    let mut b = Builder {
-        out: Params::default(),
-        seen_ua: std::collections::HashSet::new(),
-    };
+    let mut b = Builder::default();
     let dev = format!("/devices/{index}");
 
-    for (path, prop_name, hint, disruptive) in ROOT {
-        if let Some(prop) = root.prop(prop_name) {
-            b.add(
-                (*path).to_owned(),
-                path.replace(['/', '_'], " "),
-                format!("/{prop_name}"),
-                prop,
-                *hint,
-                *disruptive,
-            );
-        }
-    }
-    for (path, prop_name, hint) in DEVICE {
-        if let Some(prop) = device.prop(prop_name) {
-            b.add(
-                (*path).to_owned(),
-                path.replace(['/', '_'], " "),
-                format!("{dev}/{prop_name}"),
-                prop,
-                *hint,
-                false,
-            );
-        }
-    }
+    b.named(root, "", ROOT);
+    b.named(device, &dev, DEVICE);
 
     if let Some(inputs) = device.child("inputs") {
         for (i, input) in inputs.indexed() {
-            let n = i.saturating_add(1);
-            let ua = format!("{dev}/inputs/{i}");
-            let path = format!("input/{n}");
-            let what = name_of(input).unwrap_or_else(|| format!("input {n}"));
-            b.leaves(input, &ua, &path, &what, STRIP);
-            if let Some(pre) = input.at("preamps/0") {
-                b.leaves(
-                    pre,
-                    &format!("{ua}/preamps/0"),
-                    &format!("{path}/preamp"),
-                    &format!("{what} preamp"),
-                    PREAMP,
-                );
-            }
-            b.sends(input, &ua, &path, &what);
+            b.input(input, &item_at(&format!("{dev}/inputs"), "input", i, input));
         }
     }
     if let Some(auxs) = device.child("auxs") {
         for (i, aux) in auxs.indexed() {
-            let n = i.saturating_add(1);
-            let ua = format!("{dev}/auxs/{i}");
-            let path = format!("aux/{n}");
-            let what = name_of(aux).unwrap_or_else(|| format!("aux {n}"));
-            b.leaves(aux, &ua, &path, &what, AUX);
-            b.sends(aux, &ua, &path, &what);
+            b.aux(aux, &item_at(&format!("{dev}/auxs"), "aux", i, aux));
         }
     }
     if let Some(outputs) = device.child("outputs") {
-        let mut monitor_done = false;
+        let monitor = outputs
+            .indexed()
+            .find(|(_, o)| is_monitor(o))
+            .map(|(i, _)| i);
         for (i, output) in outputs.indexed() {
-            let n = i.saturating_add(1);
-            let ua = format!("{dev}/outputs/{i}");
-            if !monitor_done && is_monitor(output) {
-                monitor_done = true;
-                b.leaves(output, &ua, "monitor", "monitor", MONITOR);
-                continue;
+            if monitor == Some(i) {
+                let at = At::new(format!("{dev}/outputs/{i}"), "monitor", "monitor");
+                b.output(output, &at, true);
+            } else {
+                b.output(
+                    output,
+                    &item_at(&format!("{dev}/outputs"), "output", i, output),
+                    false,
+                );
             }
-            let what = name_of(output).unwrap_or_else(|| format!("output {n}"));
-            b.leaves(output, &ua, &format!("output/{n}"), &what, OUTPUT);
         }
     }
+
+    b.rest(
+        &without(device, &["inputs", "auxs", "outputs"]),
+        &At::new(dev.as_str(), "device", "device"),
+    );
+    b.rest(&without(root, NOT_ENGINE), &At::new("", "engine", "engine"));
     b.out
+}
+
+/// `node` without the children named in `skip` (walked on their own).
+fn without(node: &Node, skip: &[&str]) -> Node {
+    Node {
+        properties: node.properties.clone(),
+        children: node
+            .children
+            .iter()
+            .filter(|(k, _)| !skip.contains(&k.as_str()))
+            .cloned()
+            .collect(),
+    }
 }
