@@ -10,6 +10,7 @@ members = [
     "apps/patchbay",
     "features/patchbay",
     "features/patchbay/antelope",
+    "features/patchbay/apollo",
     "features/patchbay/driver",
     "features/patchbay/yamaha-tf",
 ]
@@ -26,6 +27,7 @@ repository = "https://github.com/FastTrackStudios/patchbay"
 # Patchbay's own crates.
 patchbay = { path = "features/patchbay" }
 patchbay-antelope = { path = "features/patchbay/antelope" }
+patchbay-apollo = { path = "features/patchbay/apollo" }
 patchbay-yamaha-tf = { path = "features/patchbay/yamaha-tf" }
 
 # Still in Studio (studio#510): the app shell every FTS app shares (the iOS

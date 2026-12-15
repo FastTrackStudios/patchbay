@@ -11,6 +11,7 @@ on today" needs answering in seconds, not by reading `pw-link -l` output.
 | crate | what it is |
 |---|---|
 | `patchbay` (`features/patchbay`) | the engine — PipeWire graph state, links, persistence, the Core Audio / Dante / Antelope adapters — plus its wire types (`vox`) and its Dioxus interface (`ui`), as cargo features |
+| `patchbay-apollo` (`features/patchbay/apollo`) | the Universal Audio Apollo family: the UA Mixer Engine protocol (UA's engine or open-apollo's daemon), discovery, the console view, and its extension (`server`, `ui`, `extension`) |
 | `patchbay-yamaha-tf` (`features/patchbay/yamaha-tf`) | the Yamaha TF family: RCP, discovery, the console view, and its extension (`server`, `ui`, `extension`) |
 | `patchbay-driver` (`features/patchbay/driver`) | the macOS AudioServerPlugIn behind the virtual devices |
 | `fts-patchbay` (`apps/patchbay`) | the desktop app + RPC server (`ws://:4046`), the `patchbay` agent/script CLI, and the browser remote (`--platform web`) |
@@ -164,13 +165,14 @@ routing changes made elsewhere, so its router can be up to five seconds
 behind the hardware panel; and its trim page says out loud that ALL mode
 moves all 32 line inputs at once.
 
-With **no config at all**, four entries come up, each auto-discovered and
+With **no config at all**, these entries come up, each auto-discovered and
 each failing soft (a missing device never affects the others):
 
 | name | kind | found by | state when absent |
 |---|---|---|---|
 | `system-audio` | `system-audio` | Core Audio (macOS) / the PipeWire graph (Linux); read-only summary | — |
 | `galaxy32` | `antelope-galaxy32` | Antelope Manager Server multicast announce | `not found` |
+| `apollo`, `apollo-2` | `uaudio-apollo` | this machine's UA Mixer Engine ports (127.0.0.1:4710, 4810, …) + Bonjour `_uamixer._tcp`; one entry per unit; last address cached in `<config>.state.json` | `not found` |
 | `tf1` | `yamaha-tf` | TCP 49280 probe of the local /24 subnets + `devinfo productname` (read-only); last address cached in `<config>.state.json` | `not found` |
 | `dante` | `dante` | mDNS (`_netaudio-arc`) + ARC reads; the whole network is one device | `not found` |
 

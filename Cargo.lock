@@ -6324,6 +6324,7 @@ dependencies = [
  "libc",
  "patchbay",
  "patchbay-antelope",
+ "patchbay-apollo",
  "patchbay-yamaha-tf",
  "serde",
  "serde_json",
@@ -11754,6 +11755,27 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2 0.6.5",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "patchbay-apollo"
+version = "26.10.0"
+dependencies = [
+ "architect",
+ "architect-extensions",
+ "architect-settings",
+ "dioxus",
+ "futures",
+ "mdns-sd",
+ "parking_lot",
+ "patchbay",
+ "patchbay-apollo",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
