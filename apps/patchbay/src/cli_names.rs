@@ -113,7 +113,10 @@ pub async fn run(c: &PatchbayServiceClient, cmd: NamesCmd, json: bool) -> eyre::
             channel,
             name,
         } => {
-            ok_or_msg(c.set_channel_name(device.clone(), channel.clone(), name.clone()).await)?;
+            ok_or_msg(
+                c.set_channel_name(device.clone(), channel.clone(), name.clone())
+                    .await,
+            )?;
             let list = ok_or_msg(c.port_names(device).await)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&list)?);
@@ -121,9 +124,11 @@ pub async fn run(c: &PatchbayServiceClient, cmd: NamesCmd, json: bool) -> eyre::
                 println!("{channel} → {name:?}");
                 for d in &list {
                     for side in d.names.iter().flat_map(|n| &n.sides) {
-                        for ch in side.channels.iter().filter(|ch| {
-                            ch.source == channel && side.side == PortSide::Capture
-                        }) {
+                        for ch in side
+                            .channels
+                            .iter()
+                            .filter(|ch| ch.source == channel && side.side == PortSide::Capture)
+                        {
                             println!("  {}", ch.label);
                         }
                     }
