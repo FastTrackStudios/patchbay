@@ -283,3 +283,79 @@ impl PrmInfo {
         }
     }
 }
+
+/// One `mtrinfo` row: `OK mtrinfo <i> "<address>" <count> <type>`, e.g.
+/// `OK mtrinfo 1 "MIXER:Current/InCh/PreFader" 32 level` (TF1 V4.55
+/// answers 0–20 and `ERROR mtrinfo UnknownAddress` after).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MtrInfo {
+    /// Row index.
+    pub index: u32,
+    /// Stream address, e.g. `MIXER:Current/InCh/PreFader`.
+    pub address: String,
+    /// Channels in one frame.
+    pub count: u16,
+    /// Value type (`level`).
+    pub ty: String,
+}
+
+impl MtrInfo {
+    /// Parse the arguments after `OK mtrinfo`.
+    ///
+    /// # Errors
+    /// [`TfError::Protocol`] on a malformed row.
+    pub fn from_args(args: &[Token]) -> Result<Self> {
+        let bad = || TfError::Protocol(format!("malformed mtrinfo row: {args:?}"));
+        let [index, address, count, ty, ..] = args else {
+            return Err(bad());
+        };
+        Ok(Self {
+            index: index.text.parse().map_err(|_| bad())?,
+            address: address.text.clone(),
+            count: count.text.parse().map_err(|_| bad())?,
+            ty: ty.text.clone(),
+        })
+    }
+
+    /// Parse a whole `OK mtrinfo …` line.
+    ///
+    /// # Errors
+    /// [`TfError::Protocol`] if the line is not an `OK mtrinfo` row.
+    pub fn parse_line(line: &str) -> Result<Self> {
+        match Line::parse(line) {
+            Line::Ok { verb, args, .. } if verb == "mtrinfo" => Self::from_args(&args),
+            _ => Err(TfError::Protocol(format!("not an mtrinfo row: {line:?}"))),
+        }
+    }
+}
+
+/// One meter frame: `NOTIFY mtr <address> level <hex> <hex> …`, one
+/// two-digit hex byte per channel (0 = below the floor, else 1 dB steps).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeterFrame {
+    /// Stream address, e.g. `MIXER:Current/InCh/PreFader`.
+    pub address: String,
+    /// Raw readings, channel order.
+    pub raw: Vec<u8>,
+}
+
+impl MeterFrame {
+    /// Parse the arguments after `NOTIFY mtr`.
+    ///
+    /// # Errors
+    /// [`TfError::Protocol`] on a malformed frame.
+    pub fn from_args(args: &[Token]) -> Result<Self> {
+        let bad = || TfError::Protocol(format!("malformed meter frame: {args:?}"));
+        let [address, _ty, values @ ..] = args else {
+            return Err(bad());
+        };
+        let raw = values
+            .iter()
+            .map(|t| u8::from_str_radix(&t.text, 16).map_err(|_| bad()))
+            .collect::<Result<Vec<u8>>>()?;
+        Ok(Self {
+            address: address.text.clone(),
+            raw,
+        })
+    }
+}

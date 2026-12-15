@@ -203,6 +203,45 @@ impl Command {
         }
     }
 
+    /// `ssupdate_ex <bank> <n>`. **Overwrites scene `n` with the current
+    /// mix, without confirmation.**
+    #[must_use]
+    pub fn ssupdate(bank: SceneBank, n: u8) -> Self {
+        Self {
+            verb: "ssupdate_ex".to_owned(),
+            args: vec![Arg::Word(bank.wire().to_owned()), Arg::Int(i64::from(n))],
+        }
+    }
+
+    /// `mtrinfo <index>`.
+    #[must_use]
+    pub fn mtrinfo(index: u32) -> Self {
+        Self {
+            verb: "mtrinfo".to_owned(),
+            args: vec![Arg::Int(i64::from(index))],
+        }
+    }
+
+    /// `mtrstart <address> <interval_ms>`: the console streams `NOTIFY mtr`
+    /// frames for `address` on this session every `interval_ms` (the
+    /// stream lapses unless renewed; read-only).
+    #[must_use]
+    pub fn mtrstart(address: &str, interval_ms: u32) -> Self {
+        Self {
+            verb: "mtrstart".to_owned(),
+            args: vec![
+                Arg::Word(address.to_owned()),
+                Arg::Int(i64::from(interval_ms)),
+            ],
+        }
+    }
+
+    /// `mtrstop <address>` (the bare `mtrstop` answers `WrongFormat`).
+    #[must_use]
+    pub fn mtrstop(address: &str) -> Self {
+        Self::raw("mtrstop", &[address])
+    }
+
     /// `scpmode keepalive <ms>`: the console drops the session when
     /// nothing arrives within `ms`. A session setting.
     #[must_use]

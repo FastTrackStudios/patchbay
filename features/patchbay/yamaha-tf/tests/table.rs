@@ -12,9 +12,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use patchbay_yamaha_tf::rcp::token::tokenize;
 use patchbay_yamaha_tf::{
-    ModelLimits, ParamTable, SceneField, Target, ValueKind, Vocab, VocabKind, canonical_address,
-    db_to_raw, embedded_prminfo, raw_to_db,
+    MeterFrame, ModelLimits, MtrInfo, ParamTable, PrmInfo, SceneField, Target, ValueKind, Vocab,
+    VocabKind, canonical_address, db_to_raw, embedded_mtrinfo, embedded_prminfo, meter_db,
+    raw_to_db,
 };
 
 const LABELS: &str = include_str!("fixtures/yamaha/tf1_labels.json");
@@ -44,8 +46,8 @@ fn tf1_counts() {
     assert_eq!(count(&t, "sub/"), 14);
     assert_eq!(count(&t, "dca/"), 8 * 6);
     assert_eq!(count(&t, "mutegroup/"), 6 * 2);
-    assert_eq!(count(&t, "scene/"), 4);
-    assert_eq!(t.len(), 4376);
+    assert_eq!(count(&t, "scene/"), 5);
+    assert_eq!(t.len(), 4377);
     assert_eq!(t.skipped().len(), 10);
     assert!(
         t.skipped()
@@ -87,7 +89,7 @@ fn paths_map_to_wire_addresses() {
     let t = tf1();
     let rcp = |p: &str| match &t.by_path(p).unwrap_or_else(|| panic!("{p}")).target {
         Target::Rcp { address, x, y } => (address.clone(), *x, *y),
-        Target::Scene(_) => panic!("{p} is a scene param"),
+        other => panic!("{p} is not an RCP param: {other:?}"),
     };
     let a = |s: &str| format!("MIXER:Current/{s}");
     assert_eq!(rcp("in/1/level"), (a("InCh/Fader/Level"), 0, 0));
@@ -253,4 +255,116 @@ fn live_label_capture_matches_table_paths() {
     assert_eq!(def.path, "in/7/level");
     let raw: i64 = labels["InCh/6"]["Level"].parse().unwrap();
     assert_eq!(raw_to_db(raw), 6.7);
+}
+
+#[test]
+fn meters_map_every_mtrinfo_channel() {
+    let rows = embedded_mtrinfo().unwrap();
+    assert_eq!(rows.len(), 21);
+    let t = tf1().with_meters(&rows, &ModelLimits::TF1);
+    // (32 in + 4 st in + 4 fx rtn + 20 aux + 4 matrix + 2 st + 1 sub) × 3 pickoffs.
+    assert_eq!(count(&t, "meter/") - 1, 67 * 3);
+    assert_eq!(t.len(), 4377 + 67 * 3 + 1);
+    assert!(t.skipped().len() == 10, "{:?}", t.skipped());
+    let d = t.by_path("meter/in/3/prefader").unwrap();
+    assert_eq!(
+        d.target,
+        Target::Meter {
+            address: "MIXER:Current/InCh/PreFader".into(),
+            x: 2
+        }
+    );
+    assert_eq!(d.kind, ValueKind::Meter);
+    assert!(!d.writable);
+    assert_eq!(d.label, "CH 3 meter PreFader");
+    for p in [
+        "meter/in/1/prehpf",
+        "meter/stin/4/preeq",
+        "meter/fxrtn/2/poston",
+        "meter/aux/20/prefader",
+        "meter/matrix/4/poston",
+        "meter/stereo/r/poston",
+        "meter/sub/poston",
+    ] {
+        assert!(t.by_path(p).is_some(), "{p}");
+    }
+    let sw = t.by_path("meter/on").unwrap();
+    assert!(sw.writable && !sw.disruptive);
+    assert_eq!(
+        t.meter_streams().len(),
+        21,
+        "each stream once: {:?}",
+        t.meter_streams()
+    );
+    assert_eq!(
+        t.by_meter("MIXER:Current/Mono/PostOn", 0).unwrap().path,
+        "meter/sub/poston"
+    );
+}
+
+#[test]
+fn meter_frames_parse_and_scale() {
+    // A live TF1 frame (8 of 32 channels shown).
+    let line = "mtr MIXER:Current/InCh/PreFader level 00 00 29 00 7e 7f 01 54";
+    let toks = tokenize(line);
+    let f = MeterFrame::from_args(&toks[1..]).unwrap();
+    assert_eq!(f.address, "MIXER:Current/InCh/PreFader");
+    assert_eq!(f.raw, vec![0, 0, 0x29, 0, 126, 127, 1, 84]);
+    assert_eq!(meter_db(0), f64::NEG_INFINITY);
+    assert_eq!(meter_db(126), 0.0);
+    assert_eq!(meter_db(127), 1.0);
+    assert_eq!(meter_db(84), -42.0);
+    assert!(MeterFrame::from_args(&tokenize("mtr X level zz")[1..]).is_err());
+    let r = MtrInfo::parse_line(r#"OK mtrinfo 1 "MIXER:Current/InCh/PreFader" 32 level"#).unwrap();
+    assert_eq!((r.index, r.count, r.ty.as_str()), (1, 32, "level"));
+}
+
+#[test]
+fn uncurated_rows_map_from_their_own_prminfo() {
+    // Rows a newer firmware might list: mapped by address, typed by row.
+    let rows: Vec<PrmInfo> = [
+        r#"OK prminfo 200 "MIXER:Current/InCh/HPF/Freq" 40 0 20 600 80 "Hz" integer any rw 1"#,
+        r#"OK prminfo 201 "MIXER:Current/InCh/HPF/On" 40 0 0 1 0 "" integer any rw 1"#,
+        r#"OK prminfo 202 "MIXER:Current/InCh/EQ/Band/Gain" 40 4 -1800 1800 0 "dB" integer any rw 100"#,
+        r#"OK prminfo 203 "MIXER:Current/Mix/GEQ/Gain" 20 31 -32768 1000 0 "dB" integer any rw 100"#,
+        r#"OK prminfo 204 "MIXER:Current/InCh/Comment" 40 0 0 32 0 "" string any rw 1"#,
+        r#"OK prminfo 205 "MIXER:Current/Fx/Type" 2 0 0 30 0 "" integer any rw 1"#,
+    ]
+    .iter()
+    .map(|l| PrmInfo::parse_line(l).unwrap())
+    .collect();
+    let t = ParamTable::build(&rows, &ModelLimits::TF1);
+    let freq = t.by_path("in/1/hpf/freq").unwrap();
+    assert_eq!(freq.kind, ValueKind::Int { min: 20, max: 600 });
+    assert_eq!(freq.label, "CH 1 hpf/freq (Hz)");
+    assert!(freq.writable);
+    assert_eq!(t.by_path("in/32/hpf/on").unwrap().kind, ValueKind::Toggle);
+    assert!(t.by_path("in/33/hpf/on").is_none(), "clamped to TF1's 32");
+    let gain = t.by_path("in/2/eq/band/gain/4").unwrap();
+    assert_eq!(
+        gain.kind,
+        ValueKind::Int {
+            min: -1800,
+            max: 1800
+        }
+    );
+    assert_eq!(gain.label, "CH 2 eq/band/gain 4 (dB ÷100)");
+    assert_eq!(
+        t.by_path("aux/1/geq/gain/31").unwrap().kind,
+        ValueKind::Level
+    );
+    assert_eq!(
+        t.by_path("in/1/comment").unwrap().kind,
+        ValueKind::Text { max_len: 32 }
+    );
+    // An unknown block is skipped, not guessed.
+    assert!(t.skipped().iter().any(|s| s == "MIXER:Current/Fx/Type"));
+}
+
+#[test]
+fn scene_store_is_disruptive() {
+    let t = tf1();
+    let d = t.by_path("scene/store").unwrap();
+    assert_eq!(d.target, Target::Scene(SceneField::Store));
+    assert!(d.writable && d.disruptive);
 }

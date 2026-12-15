@@ -57,3 +57,7 @@ required-features = ["server"]
 [[example]]
 name = "tf_read"
 required-features = ["server"]
+
+[[example]]
+name = "tf_params"
+required-features = ["server"]

@@ -67,16 +67,20 @@ pub use error::{Result, TfError};
 #[cfg(feature = "server")]
 pub use rcp::command::{Command, MAX_SCENE, RcpValue, SceneBank};
 #[cfg(feature = "server")]
-pub use rcp::reply::{Line, ParamReply, PrmInfo, PrmType, SceneCurrent, SceneInfo};
+pub use rcp::reply::{
+    Line, MeterFrame, MtrInfo, ParamReply, PrmInfo, PrmType, SceneCurrent, SceneInfo,
+};
 #[cfg(feature = "server")]
 pub use tf::adapter::{NO_ROUTING, SceneState, TfAdapter, TfOptions, parse_scene};
 #[cfg(feature = "server")]
 pub use tf::table::{
-    Block, ModelLimits, ParamDef, ParamTable, SceneField, TF1_PRMINFO_JSON, Target, ValueKind,
-    canonical_address, embedded_prminfo,
+    Block, ModelLimits, ParamDef, ParamTable, SceneField, TF1_MTRINFO_JSON, TF1_PRMINFO_JSON,
+    Target, ValueKind, canonical_address, embedded_mtrinfo, embedded_prminfo,
 };
 #[cfg(feature = "server")]
-pub use tf::values::{MAX_DB, MIN_FINITE_DB, NEG_INF_RAW, db_to_raw, raw_to_db};
+pub use tf::values::{
+    MAX_DB, METER_MAX_DB, METER_MIN_DB, MIN_FINITE_DB, NEG_INF_RAW, db_to_raw, meter_db, raw_to_db,
+};
 #[cfg(feature = "server")]
 pub use tf::vocab::{TF_CATEGORIES, TF_COLORS, TF_ICONS, Vocab, VocabKind};
 

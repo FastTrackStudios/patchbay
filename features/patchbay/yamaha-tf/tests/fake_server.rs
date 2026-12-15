@@ -86,7 +86,7 @@ async fn connect_reads_everything_read_only() {
     assert!(info.online);
 
     let snap = a.cached_snapshot();
-    assert_eq!(snap.params.len(), 4376);
+    assert_eq!(snap.params.len(), 4579);
     assert!(snap.inputs.is_empty() && snap.outputs.is_empty() && snap.routes.is_empty());
     assert_eq!(
         snap.param("in/1/name").unwrap().value,
@@ -121,6 +121,7 @@ async fn connect_reads_everything_read_only() {
         "get ",
         "sscurrent_ex ",
         "ssinfo_ex ",
+        "mtrinfo ",
     ];
     for l in &log {
         assert!(
@@ -136,13 +137,23 @@ async fn connect_reads_everything_read_only() {
         !log.iter()
             .any(|l| l.starts_with("get MIXER:Current/InCh/Fader/Level 32 "))
     );
-    // prminfo enumerated until the ERROR at 108.
+    // prminfo enumerated until the ERROR at 108, mtrinfo until 21.
     assert!(log.iter().any(|l| l == "prminfo 108"));
+    assert!(log.iter().any(|l| l == "mtrinfo 21"));
+    // Meters are listed (idle) but not streamed until `meter/on`.
+    assert_eq!(
+        snap.param("meter/in/3/prefader").unwrap().value,
+        ParamValue::Level(f64::NEG_INFINITY)
+    );
+    assert_eq!(
+        snap.param("meter/on").unwrap().value,
+        ParamValue::Toggle(false)
+    );
 
     // snapshot() re-reads from the device.
     fake.clear_log().await;
     let s2 = a.snapshot().await.unwrap();
-    assert_eq!(s2.params.len(), 4376);
+    assert_eq!(s2.params.len(), 4579);
     assert_eq!(fake.count("get ").await, 4372);
 
     assert!(matches!(
@@ -573,4 +584,129 @@ async fn client_spaces_writes() {
         c.get("MIXER:Current/InCh/Fader/On", i, 0).await.unwrap();
     }
     assert!(t1.elapsed() < Duration::from_millis(90));
+}
+
+#[tokio::test]
+async fn scene_store_needs_the_explicit_flag() {
+    let fake = Fake::start().await;
+    let a = TfAdapter::connect_with(fake.addr, opts()).await.unwrap();
+    fake.clear_log().await;
+    let r = a
+        .set_param("scene/store", ParamValue::Text("B23".into()))
+        .await;
+    assert!(matches!(r, Err(DeviceError::DisruptiveWrite(_))), "{r:?}");
+    assert!(matches!(
+        a.store_scene(SceneBank::B, 23, WriteGuard::Normal).await,
+        Err(DeviceError::DisruptiveWrite(_))
+    ));
+    assert!(fake.log().await.is_empty(), "nothing sent without the flag");
+    a.apply_param(
+        "scene/store",
+        ParamValue::Text("B23".into()),
+        WriteGuard::AllowDisruptive,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fake.log().await[0], "ssupdate_ex scene_b 23");
+    assert_eq!(fake.state.lock().await.stored, vec![(SceneBank::B, 23)]);
+}
+
+#[tokio::test]
+async fn meters_stream_only_while_switched_on() {
+    let fake = Fake::start().await;
+    let a = TfAdapter::connect_with(fake.addr, opts()).await.unwrap();
+    let mut rx = a.subscribe();
+    assert!(fake.state.lock().await.meters.is_empty());
+
+    a.set_param("meter/on", ParamValue::Toggle(true))
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if fake.state.lock().await.meters.len() == 21 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(fake.state.lock().await.meters.len(), 21);
+
+    fake.inject
+        .send("NOTIFY mtr MIXER:Current/InCh/PreFader level 00 00 54".to_owned())
+        .unwrap();
+    let ev = next_event(&mut rx, changed("meter/in/3/prefader")).await;
+    assert_eq!(value_of(ev), ParamValue::Level(-42.0));
+    // An unchanged reading is not re-emitted; channel 1 stays -inf.
+    assert_eq!(
+        a.cached_snapshot()
+            .param("meter/in/1/prefader")
+            .unwrap()
+            .value,
+        ParamValue::Level(f64::NEG_INFINITY)
+    );
+    assert!(matches!(
+        a.set_param("meter/in/3/prefader", ParamValue::Level(0.0))
+            .await,
+        Err(DeviceError::ReadOnly(_))
+    ));
+
+    a.set_param("meter/on", ParamValue::Toggle(false))
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if fake.state.lock().await.meters.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(fake.state.lock().await.meters.is_empty(), "streams stopped");
+    for _ in 0..200 {
+        if a.cached_snapshot()
+            .param("meter/in/3/prefader")
+            .unwrap()
+            .value
+            == ParamValue::Level(f64::NEG_INFINITY)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        a.cached_snapshot()
+            .param("meter/in/3/prefader")
+            .unwrap()
+            .value,
+        ParamValue::Level(f64::NEG_INFINITY),
+        "idle again"
+    );
+}
+
+#[tokio::test]
+async fn meters_turn_themselves_off_after_the_hold() {
+    let fake = Fake::start().await;
+    let a = TfAdapter::connect_with(
+        fake.addr,
+        TfOptions {
+            meter_hold: Duration::from_millis(60),
+            meter_renew: Duration::from_millis(20),
+            ..opts()
+        },
+    )
+    .await
+    .unwrap();
+    let mut rx = a.subscribe();
+    a.set_param("meter/on", ParamValue::Toggle(true))
+        .await
+        .unwrap();
+    let ev = next_event(&mut rx, |e| {
+        matches!(e, DeviceEvent::ParamChanged { path, value: ParamValue::Toggle(false) } if path == "meter/on")
+    })
+    .await;
+    assert!(matches!(ev, DeviceEvent::ParamChanged { .. }));
+    for _ in 0..200 {
+        if fake.state.lock().await.meters.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(fake.state.lock().await.meters.is_empty());
+    assert!(fake.count("mtrstart ").await >= 21 * 2, "renewed while on");
 }
