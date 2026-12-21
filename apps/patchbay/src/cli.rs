@@ -14,6 +14,7 @@ mod cli_meters;
 mod cli_mix;
 mod cli_names;
 mod cli_rig;
+mod cli_scene;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -127,6 +128,13 @@ enum Cmd {
     Bus {
         #[command(subcommand)]
         cmd: cli_bus::BusCmd,
+    },
+    /// Rig scenes: the clock, a snapshot per device, the input buses, the
+    /// named routes and the links under one name. `scene diff` before
+    /// `scene recall`; disruptive changes need `--allow-disruptive`.
+    Scene {
+        #[command(subcommand)]
+        cmd: cli_scene::SceneCmd,
     },
     /// Alias a node's ports from a REAPER `ChanMap` file (channel names
     /// → port aliases). Empty path = the host's default chanmap.
@@ -748,9 +756,19 @@ fn print_dante_health(
 // One arm per subcommand: a flat dispatch table is the clearest shape
 // for a CLI, and splitting it into 30 one-call helpers would only move
 // the length around.
+/// Worker stack size for the CLI's runtime (and so `patchbay serve`'s
+/// engine): the RPC dispatch futures outgrow tokio's 2 MiB default in
+/// debug builds. Same as [`patchbay::server::RUNTIME_STACK`].
+fn main() -> eyre::Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(patchbay::server::RUNTIME_STACK)
+        .build()?
+        .block_on(run())
+}
+
 #[allow(clippy::too_many_lines)]
-#[tokio::main]
-async fn main() -> eyre::Result<()> {
+async fn run() -> eyre::Result<()> {
     let cli = Cli::parse();
     patchbay_antelope::register();
     patchbay_apollo::register();
@@ -851,6 +869,12 @@ async fn main() -> eyre::Result<()> {
                 );
                 println!("use `patchbay nodes`, `patchbay ports <node>`, or `patchbay links`");
             }
+        }
+        Cmd::Scene { cmd } => {
+            if cli.local {
+                cli_device::settle_local(&c).await;
+            }
+            Box::pin(cli_scene::run(&c, cmd, cli.json)).await?;
         }
         Cmd::Bus { cmd } => {
             Box::pin(cli_bus::run(&c, cmd, cli.json)).await?;

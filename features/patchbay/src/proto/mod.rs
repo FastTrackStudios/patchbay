@@ -13,6 +13,7 @@ mod devices;
 mod mixes;
 mod naming;
 mod rig;
+mod scenes;
 mod types;
 
 pub mod services;
@@ -22,6 +23,7 @@ pub use devices::*;
 pub use mixes::*;
 pub use naming::*;
 pub use rig::*;
+pub use scenes::*;
 pub use services::{
     PatchbayError, PatchbayService, PatchbayServiceClient, PatchbayServiceDispatcher,
     PatchbayServiceLayer, patchbay_service_layer, patchbay_service_service_descriptor,
