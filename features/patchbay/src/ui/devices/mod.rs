@@ -23,6 +23,7 @@ use dioxus::prelude::*;
 
 pub mod console;
 mod core_audio;
+mod meters;
 pub(crate) mod strip;
 
 use crate::ui::state::{self, PatchbayHandle};
@@ -633,6 +634,7 @@ fn DeviceShell(page: DevicePage) -> Element {
                     match page {
                         DevicePage::Route => rsx! { RoutePane { view: v } },
                         DevicePage::Mix => rsx! {
+                            meters::MeterDots { key: "{v.summary.id}", id: v.summary.id.clone() }
                             Console { view: v.clone() }
                             Inspector { view: v }
                         },

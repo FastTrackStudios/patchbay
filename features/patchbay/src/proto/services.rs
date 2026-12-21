@@ -80,8 +80,8 @@ pub mod patchbay_service {
     // (`ambiguous_import_visibilities`, rust-lang/rust#149145).
     use super::PatchbayError;
     use crate::proto::devices::{
-        DeviceChannel, DeviceCrosspoint, DeviceEventWire, DeviceParamValue, DeviceRestoreReport,
-        DeviceSnapshotInfo, DeviceSummary, DeviceView, FamilyInfo, ParamView,
+        DeviceChannel, DeviceCrosspoint, DeviceEventWire, DeviceMetersView, DeviceParamValue,
+        DeviceRestoreReport, DeviceSnapshotInfo, DeviceSummary, DeviceView, FamilyInfo, ParamView,
     };
     use crate::proto::mixes::{
         AggregateView, AppMeter, HostOverview, HostTargets, MixConfig, MixMeters, MixView,
@@ -611,6 +611,16 @@ pub mod patchbay_service {
         /// Every device event (all devices, tagged with the id).
         #[subscribe]
         fn device_events(&self) -> DeviceEventWire;
+
+        /// The device's level meters (peak dBFS and clip per channel),
+        /// read now. On demand: each call keeps the device's meter stream
+        /// on for a few seconds, and it stops by itself once nobody asks,
+        /// so poll while showing them.
+        async fn device_meters(&self, id: String) -> Result<DeviceMetersView, PatchbayError>;
+
+        /// [`Self::device_meters`] for every configured device; a device
+        /// that is offline or has no meters says why in `error`.
+        async fn all_device_meters(&self) -> Result<Vec<DeviceMetersView>, PatchbayError>;
 
         /// Save the device's current writable params + crosspoints under
         /// `name` (upsert). `include` / `exclude` are path prefixes

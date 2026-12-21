@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::device::{DeviceEvent, DeviceInfo, WriteGuard};
 use crate::proto::{
     DeviceChannel, DeviceConfig, DeviceCrosspoint, DeviceEventKind, DeviceEventWire,
-    DeviceLinkState, DeviceParamValue, DeviceRestoreReport, DeviceRestoreStatus,
+    DeviceLinkState, DeviceMetersView, DeviceParamValue, DeviceRestoreReport, DeviceRestoreStatus,
     DeviceSettingSnapshot, DeviceSnapshotInfo, DeviceSummary, DeviceView, FamilyInfo, ParamView,
     PatchbayError, path_in_prefix,
 };
@@ -23,10 +23,11 @@ use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
 use super::cache::DiscoveryCache;
-use super::{names, wire};
+use super::{meters, names, wire};
 use crate::family::{Adapter, ConnectCtx, ConnectError, DeviceFamily, Families};
 use crate::server::plan::devices::{self as planner, DeviceOp};
 use crate::server::presets::PresetStore;
+use crate::server::telemetry as tel;
 
 const BACKOFF_MIN: Duration = Duration::from_secs(2);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
@@ -375,6 +376,38 @@ impl DeviceHub {
         let adapter = slot.adapter()?;
         let snap = adapter.current().await.map_err(|e| wire::error(&e))?;
         Ok(wire::view(slot.summary(), &snap))
+    }
+
+    /// The device's level meters, read now (on demand: see
+    /// `DeviceAdapter::meters`).
+    pub(crate) async fn meters(&self, id: &str) -> Result<DeviceMetersView, PatchbayError> {
+        let slot = self.resolve(id)?;
+        let adapter = slot.adapter()?;
+        let read = adapter.meters().await.map_err(|e| wire::error(&e))?;
+        let v = meters::view(&slot.summary(), Ok(read));
+        tel::set(
+            tel::METER_CHANNELS,
+            i64::try_from(v.readings.len()).unwrap_or(i64::MAX),
+        );
+        Ok(v)
+    }
+
+    /// Every configured device's meters, read concurrently; a device that
+    /// is offline or has none says why.
+    pub(crate) async fn all_meters(&self) -> Vec<DeviceMetersView> {
+        let reads = self.slots.iter().map(|slot| async move {
+            let read = match slot.adapter() {
+                Ok(a) => a.meters().await.map_err(|e| meters::reason(&e)),
+                Err(e) => Err(e.to_string()),
+            };
+            meters::view(&slot.summary(), read)
+        });
+        let out = futures_util::future::join_all(reads).await;
+        tel::set(
+            tel::METER_DEVICES,
+            i64::try_from(out.len()).unwrap_or(i64::MAX),
+        );
+        out
     }
 
     /// Fresh read of the whole device from the hardware.

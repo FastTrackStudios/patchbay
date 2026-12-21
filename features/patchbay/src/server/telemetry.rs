@@ -106,3 +106,9 @@ pub(crate) const STREAMS_LISTED: &str = "patchbay.streams.listed";
 pub(crate) const STREAM_INDEX: &str = "patchbay.stream.index";
 /// `node.name` of the sink it is being moved to.
 pub(crate) const STREAM_TARGET_SINK: &str = "patchbay.stream.target_sink";
+
+// ── Device meters ───────────────────────────────────────────────────
+/// Meter channels one `device_meters` call answered with.
+pub(crate) const METER_CHANNELS: &str = "patchbay.meters.channels";
+/// Devices one `all_device_meters` call read.
+pub(crate) const METER_DEVICES: &str = "patchbay.meters.devices";

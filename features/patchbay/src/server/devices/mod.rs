@@ -10,12 +10,14 @@
 //! - [`system_audio`] — the host's own audio system as a read-only
 //!   device (Core Audio / the `PipeWire` graph).
 //! - [`wire`] — device model ↔ proto conversions.
+//! - [`meters`] — device level meters on the wire.
 //! - [`names`] — channel names as `name/<GROUP>/<n>` params.
 //! - [`naming`] — derived port names: per-device derivation tasks and
 //!   the aliases they put on the interface's `PipeWire` ports.
 
 pub(crate) mod cache;
 pub(crate) mod hub;
+pub(crate) mod meters;
 pub(crate) mod names;
 pub(crate) mod naming;
 pub(crate) mod registry;

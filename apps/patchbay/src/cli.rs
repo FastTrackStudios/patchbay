@@ -9,6 +9,7 @@
 
 mod cli_bus;
 mod cli_device;
+mod cli_meters;
 mod cli_mix;
 mod cli_names;
 
@@ -164,6 +165,16 @@ enum Cmd {
     Device {
         #[command(subcommand)]
         cmd: cli_device::DeviceCmd,
+    },
+    /// Every device's level meters at a glance: how many channels carry
+    /// signal and which are clipping. Meters run only while something
+    /// reads them; `--watch` keeps reading (ctrl-c to stop). Per channel:
+    /// `patchbay device meters <id>`.
+    Meters {
+        /// Keep reading and redraw until interrupted (`--json`: one JSON
+        /// array per line).
+        #[arg(long)]
+        watch: bool,
     },
     /// Loopback / OBS-style host audio mixes (macOS): apps, inputs and
     /// system audio summed into outputs like the "Broadcast" virtual mic.
@@ -645,6 +656,12 @@ async fn main() -> eyre::Result<()> {
             }
             let url = cli.url.clone();
             cli_device::run(&c, || stream_client(url), cmd, cli.json).await?;
+        }
+        Cmd::Meters { watch } => {
+            if cli.local {
+                cli_device::settle_local(&c).await;
+            }
+            cli_meters::all(&c, watch, cli.json).await?;
         }
         Cmd::Status => {
             if cli.json {

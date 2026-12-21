@@ -26,7 +26,8 @@ model into Facet wire types (see [In the app](#in-the-app-hub-rpc-cli-ui)).
 | Parameters | `Param{path, label, kind, value, writable, disruptive}`, `ParamKind`, `ParamValue` | Slash paths such as `mixer/1/strip/16/level` (1-based, like the panel). Kinds are `Level{min_db,max_db}`, `Pan` (-1..1), `Toggle`, `Enum{options}`, `Int{min,max}` and `Text`. Channel names and colours are `Text` params. |
 | Snapshot | `DeviceSnapshot{info, inputs, outputs, routes, params}` | Read from the device. Has lookup helpers. |
 | Events | `DeviceEvent` | `ParamChanged`, `RouteChanged`, `Online`, `Offline`, `SnapshotReplaced` (re-read everything). |
-| Behaviour | `DeviceAdapter` | `info`, `snapshot`, `apply_param(path, value, WriteGuard)` / `set_param`, `set_route`, `subscribe`. Uses native `async fn` in traits with `Send` futures. `DynDeviceAdapter` is the object-safe, boxed-future twin (blanket impl) for `Vec<Box<dyn DynDeviceAdapter>>`. |
+| Meters | `DeviceMeters{live, readings}`, `MeterReading{group, channel, label, peak_db, clip}` | Measurements, not params or events: peak dBFS per channel (`-inf` below the floor), the device's clip flag, `has_signal` above -60 dBFS, `is_clipping` at 0 dBFS or flagged. `DeviceAdapter::meters` (default `Unsupported`) is **on demand**: a call keeps the device's meter stream on for a hold, and it stops by itself when nobody asks. |
+| Behaviour | `DeviceAdapter` | `info`, `snapshot`, `apply_param(path, value, WriteGuard)` / `set_param`, `set_route`, `subscribe`, `meters`. Uses native `async fn` in traits with `Send` futures. `DynDeviceAdapter` is the object-safe, boxed-future twin (blanket impl) for `Vec<Box<dyn DynDeviceAdapter>>`. |
 | Errors | `DeviceError` | Clonable string variants: `Offline`, `Timeout`, `UnknownParam`, `UnknownPort`, `InvalidValue`, `ReadOnly`, `DisruptiveWrite`, `Unsupported`, `Protocol`, `Transport`. |
 
 ### Contract every adapter keeps
@@ -112,6 +113,23 @@ Quirks worth knowing:
   one that answers a read.
 - Writes get no reply. A client does not receive notifications of its own
   writes, so confirmation must come from a read-back.
+- **Mirror refresh** (`galaxy32/refresh.rs`). The mirror is kept current by
+  our confirmed writes and other clients' notified writes (`set_mixer`,
+  `set_reverb_config`, `set_stereo_link`, `set_trim_config`,
+  `set_afx_order`, `set_<effect>_conf`, `set_panning_law`); monitor, clock
+  and gains ride the cyclic state. The re-read is the safety net, per
+  section: the 19 routing pages every 5 s (the panel's routing edits are
+  not reliably notified), everything else once a minute, staggered one
+  5 s tick apart. A section is read sooner after an AFX insert change, a
+  notified change the mirror can't place, or a lost event (then the whole
+  device). 295 requests a minute in steady state, down from 812 (66 every
+  5 s), plus one per loaded AFX insert per minute in both.
+- **Meters** (`galaxy32/meters.rs`) cost no request: the cyclic state
+  already carries the panel's peaks (`peaks_meters_a`/`_b`, the two meter
+  banks `pm_bank_src` selects; `peaks_mixer`, `peaks_adat`, `peaks_spdif`,
+  `peaks_reverb`), as attenuation in dB below full scale, 96 the floor.
+  Groups `bank_a`, `bank_b`, `mixer`, `adat`, `spdif`, `reverb_in`,
+  `reverb_out`. Which sources the banks meter isn't decoded yet.
 - The official panel doesn't refresh when other clients write. It keeps its
   cached state and resends a whole stale page or strip on the next edit.
 
@@ -166,6 +184,11 @@ binaries call it from `main`. Its tests drive an in-process fake TF1
 - **Session.** The hub connects with `ClientOptions::keepalive = None`, so
   patchbay never sends `scpmode`; liveness comes from the read-only
   `devstatus runmode` ping.
+- **Meters.** `meter/…` params, streamed while `meter/on` is set (see the
+  adapter's docs). `DeviceAdapter::meters` sets it on each call and reads
+  them in the shared shape: `meter/in/3/prefader` is channel 3 of group
+  `in/prefader`, the stereo bus's `l`/`r` channels 1 and 2. The streams
+  stop `meter_hold` (120 s) after the last call.
 - Protocol research: `docs/patchbay/yamaha-tf-rcp.md`.
 
 ## Universal Audio Apollo (`patchbay-apollo`)
@@ -234,6 +257,13 @@ family.rs   ApolloFamily: endpoints, unit choice and claims
   TOSLink format, Dante latency, +24 dB mode, the PipeWire overrides,
   sample-rate conversion, and +48V. The text `default` is refused (the
   daemon reads it as "reset").
+- **Meters on demand** (`apollo/meters.rs`). Each input, aux and output
+  strip has `…/meters/0/{MeterPeakLevel,MeterClip}` (dB, -77 the floor;
+  a clip flag). The engine sends them only to a subscriber, at ~33 Hz and
+  only when they move, so `DeviceAdapter::meters` subscribes them on the
+  first call and unsubscribes 10 s after the last; the first call answers
+  `live: false` with the readings at the floor. Groups `input`, `aux`,
+  `output`, 1-based, labelled with the strip's name.
 - **Router: the I/O matrix**, on the engine's first unit only (on a
   multi-unit engine it is the engine's). `DAW_IN` (one channel per
   `/inputroutes` entry) takes sources `IN.<IOType>` (`IN.MicLineHiZ`,
@@ -350,7 +380,9 @@ features/patchbay/src/                 (paths below are relative to this)
   server/devices/wire.rs                patchbay-device ↔ proto conversion
   server/plan/devices.rs                pure snapshot capture + restore planner
   ui/devices/                           the device views (generic view, consoles)
+  server/devices/meters.rs              device meters → DeviceMetersView
 apps/patchbay/src/cli_device.rs         `patchbay device …`
+apps/patchbay/src/cli_meters.rs         `patchbay device meters`, `patchbay meters`
 ```
 
 - **Defaults.** With no `devices` section the hub starts one entry per
@@ -394,6 +426,15 @@ apps/patchbay/src/cli_device.rs         `patchbay device …`
   `read_only`, `unknown_param`, `ambiguous_device`, …).
 - **Writes** return the device's read-back: the param after
   `set_device_param`, the crosspoint after `set_device_route`.
+- **Meters** (`device_meters(id)`, `all_device_meters`;
+  `server/devices/meters.rs`): `DeviceMetersView{id, name, live, signal,
+  clipping, readings: [{group, channel, label, peak_db, clip, signal}],
+  error}`, `peak_db` null when silent. On demand, so poll while showing
+  them. CLI: `patchbay device meters <id> [--watch] [--json]` (per
+  channel, a bar from -60 dBFS) and `patchbay meters [--watch]` (signal /
+  clip counts per device, the clipping channels named). The Mix page
+  draws a dot per channel (dim, green with signal, red clipping),
+  polling once a second while it is open.
 - **Snapshots** live in the config (`device_snapshots`). Each one stores
   the writable params and all crosspoints by stable path, filtered by
   include/exclude prefixes. Prefixes match whole segments, so

@@ -25,6 +25,8 @@
 //!   turns itself off after [`TfOptions::meter_hold`]), so a forgotten
 //!   watch never streams forever. Changes arrive as `ParamChanged`, at
 //!   most one per meter per frame and only when the reading moves.
+//!   [`DeviceAdapter::meters`] reads the same values in the shared meter
+//!   shape and sets `meter/on` itself, so polling it keeps them coming.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -36,8 +38,8 @@ use futures_util::StreamExt;
 use futures_util::future::join_all;
 use parking_lot::Mutex;
 use patchbay::device::{
-    ChannelRef, DeviceAdapter, DeviceError, DeviceEvent, DeviceId, DeviceInfo, DeviceSnapshot,
-    Param, ParamValue, Transport, WriteGuard,
+    ChannelRef, DeviceAdapter, DeviceError, DeviceEvent, DeviceId, DeviceInfo, DeviceMeters,
+    DeviceSnapshot, MeterReading, Param, ParamValue, Transport, WriteGuard,
 };
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
@@ -509,6 +511,44 @@ fn meter_values(table: &ParamTable, frame: &MeterFrame) -> Vec<(String, ParamVal
         .collect()
 }
 
+/// Every meter def's reading in `values`, in table order.
+///
+/// `meter/in/3/prefader` is channel 3 of group `in/prefader`, the stereo
+/// bus's `l`/`r` are channels 1 and 2, and a block with no instance
+/// segment (`meter/sub/poston`) is channel 1 of its group.
+fn meter_readings(defs: &[ParamDef], values: &HashMap<String, ParamValue>) -> Vec<MeterReading> {
+    defs.iter()
+        .filter(|d| matches!(d.target, Target::Meter { .. }))
+        .filter_map(|d| {
+            let segs: Vec<&str> = d.path.strip_prefix("meter/")?.split('/').collect();
+            let (group, channel) = match segs.as_slice() {
+                [block, inst, pickoff] => (format!("{block}/{pickoff}"), meter_channel(inst)?),
+                [block, pickoff] => (format!("{block}/{pickoff}"), 1),
+                _ => return None,
+            };
+            let peak = match values.get(&d.path) {
+                Some(ParamValue::Level(db)) => *db,
+                _ => f64::NEG_INFINITY,
+            };
+            Some(MeterReading::from_peak(
+                group,
+                channel,
+                d.label.clone(),
+                peak,
+            ))
+        })
+        .collect()
+}
+
+/// A meter's instance segment as a 1-based channel.
+fn meter_channel(seg: &str) -> Option<u16> {
+    match seg {
+        "l" => Some(1),
+        "r" => Some(2),
+        n => n.parse().ok(),
+    }
+}
+
 /// When a `meter/on` set now lapses (saturating: a huge hold never ends).
 fn hold_deadline(hold: Duration) -> tokio::time::Instant {
     let now = tokio::time::Instant::now();
@@ -870,5 +910,44 @@ impl DeviceAdapter for TfAdapter {
 
     fn subscribe(&self) -> broadcast::Receiver<DeviceEvent> {
         self.inner.core.events.subscribe()
+    }
+
+    /// The `meter/…` readings. Each call sets `meter/on` (holding the
+    /// streams open for [`TfOptions::meter_hold`] more); the first answers
+    /// `live: false` with the meters still idle.
+    async fn meters(&self) -> Result<DeviceMeters, DeviceError> {
+        let core = &self.inner.core;
+        let live = core.meters_on();
+        core.set_meter_switch(true);
+        let readings = meter_readings(core.table.defs(), &core.state.lock().values);
+        Ok(DeviceMeters { live, readings })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meter_params_become_readings() {
+        let table = ParamTable::build(&embedded_prminfo().unwrap(), &ModelLimits::TF1)
+            .with_meters(&embedded_mtrinfo().unwrap(), &ModelLimits::TF1);
+        let values = HashMap::from([
+            ("meter/in/3/prefader".to_owned(), ParamValue::Level(-20.0)),
+            ("meter/stereo/r/poston".to_owned(), ParamValue::Level(1.0)),
+        ]);
+        let r = meter_readings(table.defs(), &values);
+        assert_eq!(r.len(), 67 * 3, "every meter, `meter/on` left out");
+        let in3 = r
+            .iter()
+            .find(|m| m.group == "in/prefader" && m.channel == 3)
+            .unwrap();
+        assert!(in3.has_signal() && !in3.is_clipping());
+        let st_r = r
+            .iter()
+            .find(|m| m.group == "stereo/poston" && m.channel == 2)
+            .unwrap();
+        assert!(st_r.is_clipping());
+        assert_eq!(r.iter().filter(|m| m.has_signal()).count(), 2);
     }
 }

@@ -54,6 +54,14 @@ pub enum DeviceCmd {
     /// Stream this device's events until interrupted (`--json` = one
     /// JSON object per line). `all` watches every device.
     Watch { id: String },
+    /// Level meters: peak dBFS and clip per channel (Galaxy32, Apollo,
+    /// TF). Meters run only while something reads them; `--watch` keeps
+    /// reading and redraws (`--json`: one JSON object per line).
+    Meters {
+        id: String,
+        #[arg(long)]
+        watch: bool,
+    },
     /// Named device snapshots (params + crosspoints, saved in config).
     Snapshot {
         #[command(subcommand)]
@@ -468,6 +476,9 @@ pub async fn run(
                 source_label(previous.as_ref()),
                 source_label(cp.source.as_ref())
             );
+        }
+        DeviceCmd::Meters { id, watch } => {
+            return crate::cli_meters::device(c, id, watch, json).await;
         }
         DeviceCmd::Watch { id } => {
             let filter = if id == "all" {
