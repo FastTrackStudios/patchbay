@@ -18,13 +18,14 @@
 [build]
 rustflags = ["-C", "force-frame-pointers=yes"]
 
-# mold instead of the default `ld.bfd`: linking is the serial tail of every
-# build. Comes from the dev shell (devenv-fleet's `rust` module); GCC accepts
-# -fuse-ld=mold natively.
+# The linker is Rust's own LLD (rust-lld, the default on x86_64 Linux since
+# Rust 1.90). It ships with the toolchain, so a build links the same inside
+# and outside the dev shell, and about as fast as mold. Don't add
+# `-C link-arg=-fuse-ld=mold` back: without mold on PATH, gcc's collect2
+# fails with "cannot find 'ld'".
 [target.x86_64-unknown-linux-gnu]
 rustflags = [
   "-C", "force-frame-pointers=yes",
-  "-C", "link-arg=-fuse-ld=mold",
   "-C", "target-cpu=x86-64-v3",
 ]
 
