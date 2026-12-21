@@ -16,12 +16,17 @@ use crate::proto::{
     PermissionsStatus, PresetLink, RouteEndpoint, RoutingPreset, ServiceAction, ServiceStatus,
     VirtualSink, patchbay_service_service_descriptor, serve_patchbay_service,
 };
+use crate::proto::{
+    ChangeOp, ChangeOutcome, ChangePlan, ChangeRequest, JournalEntry, StepStatus, UndoRequest,
+};
 use parking_lot::{Mutex, RwLock};
 
 use crate::server::devices::naming::PortNaming;
 use crate::server::engine::{self, Command, EngineHandle};
+use crate::server::journal::Journal;
 use crate::server::meters::Taps;
 use crate::server::plan;
+use crate::server::plan::changes::Missing;
 use crate::server::presets::PresetStore;
 use crate::server::settle::{Burst, Settle};
 use crate::server::store::GraphStore;
@@ -32,6 +37,10 @@ const STATE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(
 /// How often the event pump wakes to check whether the graph has gone
 /// quiet. Bounds settle latency; it is not itself a settle delay.
 const SETTLE_TICK: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Plan → execute → journal for every change a client asks for.
+#[path = "changes.rs"]
+mod changes;
 
 /// The headless patchbay backend: `PipeWire` engine thread, graph
 /// mirror, presets/aliases, and the RPC surface. Cheap to clone; all
@@ -66,6 +75,9 @@ struct Inner {
     /// Registered by the hosting app (`Patchbay.app`); see
     /// [`crate::server::permissions`].
     permissions: std::sync::OnceLock<Arc<dyn crate::server::permissions::PermissionProvider>>,
+    /// Every change made for a client, with its inverse (`history`,
+    /// `undo`).
+    journal: Journal,
 }
 
 impl Default for PatchbayBackend {
@@ -179,6 +191,9 @@ impl PatchbayBackend {
                 icons: crate::server::icons::IconCache::default(),
                 meters: Mutex::new(Taps::default()),
                 permissions: std::sync::OnceLock::new(),
+                journal: Journal::open_at(crate::server::journal::path_beside(
+                    &crate::server::presets::config_path(),
+                )),
             }),
         }
     }
@@ -216,34 +231,57 @@ impl PatchbayBackend {
             .fold(core, |router, family| family.routes(router))
     }
 
-    /// Resolve + send one create-link command. Returns whether a
-    /// command was actually sent (false = link already exists).
-    fn create_link_inner(&self, output_port: u32, input_port: u32) -> Result<bool, PatchbayError> {
-        let (output_node, input_node) = {
-            let store = self.inner.store.read();
-            if store.link_between(output_port, input_port).is_some() {
-                return Ok(false);
-            }
-            let out_node = store
-                .node_of_port(output_port)
-                .ok_or_else(|| PatchbayError::not_found("output port", &output_port))?
-                .id;
-            let in_node = store
-                .node_of_port(input_port)
-                .ok_or_else(|| PatchbayError::not_found("input port", &input_port))?
-                .id;
-            (out_node, in_node)
+    /// The names of the ports `output_port` → `input_port` (global
+    /// ids), the form every change and the journal use.
+    fn link_names(&self, output_port: u32, input_port: u32) -> Result<PresetLink, PatchbayError> {
+        let store = self.inner.store.read();
+        let end = |port: u32, what: &str| {
+            let p = store
+                .ports
+                .get(&port)
+                .ok_or_else(|| PatchbayError::not_found(what, &port))?;
+            let n = store
+                .nodes
+                .get(&p.node_id)
+                .ok_or_else(|| PatchbayError::not_found(what, &port))?;
+            Ok::<_, PatchbayError>((n.name.clone(), p.name.clone()))
         };
+        let (output_node, output_port) = end(output_port, "output port")?;
+        let (input_node, input_port) = end(input_port, "input port")?;
+        Ok(PresetLink {
+            output_node,
+            output_port,
+            input_node,
+            input_port,
+        })
+    }
+
+    /// Find an input bus by name (case-insensitive), as configured now.
+    fn bus_named(&self, name: &str) -> Option<InputBus> {
         self.inner
-            .engine
-            .send(Command::CreateLink {
-                output_node,
-                output_port,
-                input_node,
-                input_port,
-            })
-            .map_err(PatchbayError::EngineUnavailable)?;
-        Ok(true)
+            .presets
+            .input_buses()
+            .into_iter()
+            .find(|b| b.name.eq_ignore_ascii_case(name.trim()))
+    }
+
+    /// A bus edit, journaled with the bus as it was before.
+    async fn journaled_bus_op<T, F>(
+        &self,
+        bus: &str,
+        summary: String,
+        f: F,
+    ) -> Result<T, PatchbayError>
+    where
+        F: FnOnce(&crate::server::input_buses::Ctx<'_>) -> Result<T, PatchbayError>
+            + Send
+            + 'static,
+        T: Send + 'static,
+    {
+        let prior = self.bus_named(bus);
+        let out = self.bus_op(f).await?;
+        self.record_bus_edit(summary, prior, self.bus_named(bus), bus);
+        Ok(out)
     }
 
     /// Current links as name-keyed [`PresetLink`]s (links with
@@ -276,6 +314,31 @@ impl PatchbayBackend {
         });
         out.dedup();
         out
+    }
+}
+
+impl PatchbayBackend {
+    /// The change request applying `preset` makes: its links, and in
+    /// `exclusive` mode the removal of every other live link.
+    fn preset_request(&self, preset: &RoutingPreset, exclusive: bool) -> ChangeRequest {
+        let ops = plan::presets::ops(&self.inner.store.read(), preset, exclusive);
+        let mode = if exclusive { " --exclusive" } else { "" };
+        ChangeRequest {
+            ops,
+            label: format!("preset apply '{}'{mode}", preset.name),
+            origin: changes::RPC_ORIGIN.to_owned(),
+            allow_disruptive: false,
+            skip_missing: true,
+        }
+    }
+}
+
+/// How a request treats links whose endpoints are absent.
+const fn missing_of(request: &ChangeRequest) -> Missing {
+    if request.skip_missing {
+        Missing::Skip
+    } else {
+        Missing::Block
     }
 }
 
@@ -682,19 +745,30 @@ impl PatchbayService for PatchbayBackend {
     async fn create_link(&self, output_port: u32, input_port: u32) -> Result<(), PatchbayError> {
         tel::set(tel::LINK_OUTPUT_PORT, i64::from(output_port));
         tel::set(tel::LINK_INPUT_PORT, i64::from(input_port));
-        let sent = self.create_link_inner(output_port, input_port)?;
-        tel::set(tel::LINK_ALREADY_PRESENT, !sent);
+        let link = self.link_names(output_port, input_port)?;
+        let done = self
+            .commit_rpc(vec![ChangeOp::Connect { link }], false)
+            .await?;
+        tel::set(
+            tel::LINK_ALREADY_PRESENT,
+            done.plan.count(StepStatus::Change) == 0,
+        );
         Ok(())
     }
 
     async fn destroy_link(&self, link_id: u32) -> Result<(), PatchbayError> {
-        if !self.inner.store.read().links.contains_key(&link_id) {
-            return Err(PatchbayError::not_found("link", &link_id));
-        }
-        self.inner
-            .engine
-            .send(Command::DestroyLink { id: link_id })
-            .map_err(PatchbayError::EngineUnavailable)
+        let ports = self
+            .inner
+            .store
+            .read()
+            .links
+            .get(&link_id)
+            .map(|l| (l.output_port, l.input_port));
+        let (out, inp) = ports.ok_or_else(|| PatchbayError::not_found("link", &link_id))?;
+        let link = self.link_names(out, inp)?;
+        self.commit_rpc(vec![ChangeOp::Disconnect { link }], false)
+            .await
+            .map(drop)
     }
 
     async fn connect_one_to_one(
@@ -723,12 +797,15 @@ impl PatchbayService for PatchbayBackend {
                 "no numeric-suffix port pairs between {output_node} and {input_node}"
             )));
         }
-        let mut created = 0u32;
-        for (out, inp) in pairs {
-            if self.create_link_inner(out, inp)? {
-                created = created.saturating_add(1);
-            }
-        }
+        let ops = pairs
+            .into_iter()
+            .map(|(out, inp)| {
+                self.link_names(out, inp)
+                    .map(|link| ChangeOp::Connect { link })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let done = self.commit_rpc(ops, false).await?;
+        let created = u32::try_from(done.plan.count(StepStatus::Change)).unwrap_or(u32::MAX);
         tel::set(tel::ROUTES_LINKS_CREATED, i64::from(created));
         Ok(created)
     }
@@ -738,7 +815,7 @@ impl PatchbayService for PatchbayBackend {
         output_node: String,
         input_node: String,
     ) -> Result<u32, PatchbayError> {
-        let link_ids: Vec<u32> = {
+        let ports: Vec<(u32, u32)> = {
             let store = self.inner.store.read();
             let node_id = |name: &str| store.nodes.values().find(|n| n.name == name).map(|n| n.id);
             let (Some(out_id), Some(in_id)) = (node_id(&output_node), node_id(&input_node)) else {
@@ -751,16 +828,18 @@ impl PatchbayService for PatchbayBackend {
                 .links
                 .values()
                 .filter(|l| l.output_node == out_id && l.input_node == in_id)
-                .map(|l| l.id)
+                .map(|l| (l.output_port, l.input_port))
                 .collect()
         };
-        for id in &link_ids {
-            self.inner
-                .engine
-                .send(Command::DestroyLink { id: *id })
-                .map_err(PatchbayError::EngineUnavailable)?;
-        }
-        Ok(u32::try_from(link_ids.len()).unwrap_or(u32::MAX))
+        let ops = ports
+            .into_iter()
+            .map(|(out, inp)| {
+                self.link_names(out, inp)
+                    .map(|link| ChangeOp::Disconnect { link })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let done = self.commit_rpc(ops, false).await?;
+        Ok(u32::try_from(done.plan.count(StepStatus::Change)).unwrap_or(u32::MAX))
     }
 
     async fn list_presets(&self) -> Result<Vec<RoutingPreset>, PatchbayError> {
@@ -791,31 +870,28 @@ impl PatchbayService for PatchbayBackend {
             .preset(&name)
             .ok_or_else(|| PatchbayError::not_found("preset", &name))?;
 
-        // Plan against one consistent snapshot of the graph, then
-        // execute. Exclusive mode tears links DOWN, so deciding what to
-        // destroy must not race a half-applied create.
-        let planned = {
-            let store = self.inner.store.read();
-            plan::presets::plan(&store, &preset, exclusive)
-        };
+        let done = self
+            .commit(self.preset_request(&preset, exclusive), Missing::Skip)
+            .await;
+        let report = plan::presets::report(&done.outcome.plan);
 
         tel::set(tel::PRESET_NAME, name);
         tel::set(tel::PRESET_EXCLUSIVE, exclusive);
-        tel::set(tel::PRESET_CREATED, i64::from(planned.report.created));
-        tel::set(tel::PRESET_EXISTING, i64::from(planned.report.existing));
-        tel::set(tel::PRESET_DESTROYED, i64::from(planned.report.destroyed));
+        tel::set(tel::PRESET_CREATED, i64::from(report.created));
+        tel::set(tel::PRESET_EXISTING, i64::from(report.existing));
+        tel::set(tel::PRESET_DESTROYED, i64::from(report.destroyed));
         tel::set(
             tel::PRESET_MISSING,
-            i64::try_from(planned.report.missing.len()).unwrap_or(i64::MAX),
+            i64::try_from(report.missing.len()).unwrap_or(i64::MAX),
         );
 
-        let (_, failed) = execute(&self.inner.engine, planned.commands);
-        if failed > 0 {
+        if let Some(e) = done.error {
             return Err(PatchbayError::EngineUnavailable(format!(
-                "{failed} of the preset's commands were refused (engine reconnecting)"
+                "the preset stopped part-way ({}); what it did is in `patchbay history`",
+                e
             )));
         }
-        Ok(planned.report)
+        Ok(report)
     }
 
     async fn delete_preset(&self, name: String) -> Result<(), PatchbayError> {
@@ -834,28 +910,20 @@ impl PatchbayService for PatchbayBackend {
         if route.name.trim().is_empty() {
             return Err(PatchbayError::Internal("route name is empty".into()));
         }
-        // Persisting writes the config file and the apply walks the
-        // graph under a lock — both blocking, so off the executor.
-        self.blocking(move |this| {
-            this.inner.presets.set_route(route);
-            // Apply immediately so a just-added route wires up now if
-            // both ends are already present.
-            apply_named_routes(
-                &this.inner.store,
-                &this.inner.presets,
-                &this.inner.naming,
-                &this.inner.engine,
-            );
-        })
-        .await
+        // The plan brings the links the route makes now, so a just-added
+        // route wires up at once if both ends are already present.
+        self.commit_rpc(vec![ChangeOp::SetRoute { route }], false)
+            .await
+            .map(drop)
     }
 
     async fn delete_route(&self, name: String) -> Result<(), PatchbayError> {
-        self.inner
-            .presets
-            .delete_route(&name)
-            .then_some(())
-            .ok_or_else(|| PatchbayError::not_found("route", &name))
+        if !self.inner.presets.routes().iter().any(|r| r.name == name) {
+            return Err(PatchbayError::not_found("route", &name));
+        }
+        self.commit_rpc(vec![ChangeOp::RemoveRoute { name }], false)
+            .await
+            .map(drop)
     }
 
     async fn apply_routes(&self) -> Result<u32, PatchbayError> {
@@ -877,8 +945,9 @@ impl PatchbayService for PatchbayBackend {
     }
 
     async fn set_alias(&self, target: String, alias: String) -> Result<(), PatchbayError> {
-        self.blocking(move |this| this.inner.presets.set_alias(target, alias))
+        self.commit_rpc(vec![ChangeOp::SetAlias { target, alias }], false)
             .await
+            .map(drop)
     }
 
     async fn app_streams(&self) -> Result<Vec<AppStream>, PatchbayError> {
@@ -937,12 +1006,14 @@ impl PatchbayService for PatchbayBackend {
 
     async fn set_aliases(&self, entries: Vec<AliasEntry>) -> Result<u32, PatchbayError> {
         let n = u32::try_from(entries.len()).unwrap_or(u32::MAX);
-        self.blocking(move |this| {
-            this.inner
-                .presets
-                .set_aliases(entries.into_iter().map(|e| (e.target, e.alias)));
-        })
-        .await?;
+        let ops = entries
+            .into_iter()
+            .map(|e| ChangeOp::SetAlias {
+                target: e.target,
+                alias: e.alias,
+            })
+            .collect();
+        self.commit_rpc(ops, false).await?;
         Ok(n)
     }
 
@@ -1122,13 +1193,19 @@ impl PatchbayService for PatchbayBackend {
     async fn add_input_bus(&self, bus: InputBus) -> Result<InputBus, PatchbayError> {
         tel::set(tel::SINK_NAME, bus.name.clone());
         tel::set(tel::SINK_CHANNELS, i64::from(bus.channels));
-        self.bus_op(move |ctx| crate::server::input_buses::add(ctx, bus))
-            .await
+        let name = bus.name.clone();
+        self.journaled_bus_op(&name, format!("add input bus '{name}'"), move |ctx| {
+            crate::server::input_buses::add(ctx, bus)
+        })
+        .await
     }
 
     async fn remove_input_bus(&self, name: String) -> Result<(), PatchbayError> {
-        self.bus_op(move |ctx| crate::server::input_buses::remove(ctx, &name))
-            .await
+        let summary = format!("remove input bus '{name}'");
+        self.journaled_bus_op(&name.clone(), summary, move |ctx| {
+            crate::server::input_buses::remove(ctx, &name)
+        })
+        .await
     }
 
     async fn name_bus_slot(
@@ -1137,8 +1214,11 @@ impl PatchbayService for PatchbayBackend {
         slot: u32,
         name: String,
     ) -> Result<InputBus, PatchbayError> {
-        self.bus_op(move |ctx| crate::server::input_buses::name_slot(ctx, &bus, slot, &name))
-            .await
+        let summary = format!("name '{bus}' slot {slot} '{name}'");
+        self.journaled_bus_op(&bus.clone(), summary, move |ctx| {
+            crate::server::input_buses::name_slot(ctx, &bus, slot, &name)
+        })
+        .await
     }
 
     async fn bind_bus_slot(
@@ -1147,7 +1227,8 @@ impl PatchbayService for PatchbayBackend {
         slot: u32,
         source: RouteEndpoint,
     ) -> Result<InputBus, PatchbayError> {
-        self.bus_op(move |ctx| {
+        let summary = format!("bind '{bus}' slot {slot}");
+        self.journaled_bus_op(&bus.clone(), summary, move |ctx| {
             let out = crate::server::input_buses::bind_slot(ctx, &bus, slot, &source)?;
             apply_named_routes(ctx.store, ctx.presets, ctx.naming, ctx.engine);
             Ok(out)
@@ -1161,8 +1242,11 @@ impl PatchbayService for PatchbayBackend {
         left: u32,
         right: u32,
     ) -> Result<InputBus, PatchbayError> {
-        self.bus_op(move |ctx| crate::server::input_buses::set_pair(ctx, &bus, left, right))
-            .await
+        let summary = format!("pair '{bus}' slots {left}/{right}");
+        self.journaled_bus_op(&bus.clone(), summary, move |ctx| {
+            crate::server::input_buses::set_pair(ctx, &bus, left, right)
+        })
+        .await
     }
 
     async fn name_bus_pair(
@@ -1171,8 +1255,11 @@ impl PatchbayService for PatchbayBackend {
         left: u32,
         name: String,
     ) -> Result<InputBus, PatchbayError> {
-        self.bus_op(move |ctx| crate::server::input_buses::name_pair(ctx, &bus, left, &name))
-            .await
+        let summary = format!("name '{bus}' pair {left} '{name}'");
+        self.journaled_bus_op(&bus.clone(), summary, move |ctx| {
+            crate::server::input_buses::name_pair(ctx, &bus, left, &name)
+        })
+        .await
     }
 
     async fn bind_bus_pair(
@@ -1181,7 +1268,8 @@ impl PatchbayService for PatchbayBackend {
         left: u32,
         sources: Vec<RouteEndpoint>,
     ) -> Result<InputBus, PatchbayError> {
-        self.bus_op(move |ctx| {
+        let summary = format!("bind '{bus}' pair {left}");
+        self.journaled_bus_op(&bus.clone(), summary, move |ctx| {
             let out = crate::server::input_buses::bind_pair(ctx, &bus, left, &sources)?;
             apply_named_routes(ctx.store, ctx.presets, ctx.naming, ctx.engine);
             Ok(out)
@@ -1190,8 +1278,11 @@ impl PatchbayService for PatchbayBackend {
     }
 
     async fn import_bus_chanmap(&self, bus: String, path: String) -> Result<u32, PatchbayError> {
-        self.bus_op(move |ctx| crate::server::input_buses::import_chanmap(ctx, &bus, &path))
-            .await
+        let summary = format!("import chanmap into '{bus}'");
+        self.journaled_bus_op(&bus.clone(), summary, move |ctx| {
+            crate::server::input_buses::import_chanmap(ctx, &bus, &path)
+        })
+        .await
     }
 
     async fn export_bus_chanmap(&self, paths: Vec<String>) -> Result<Vec<String>, PatchbayError> {
@@ -1254,9 +1345,9 @@ impl PatchbayService for PatchbayBackend {
     }
 
     async fn force_quantum(&self, frames: u32) -> Result<(), PatchbayError> {
-        tokio::task::spawn_blocking(move || crate::server::clock::force_quantum(frames))
+        self.commit_rpc(vec![ChangeOp::ForceQuantum { frames }], false)
             .await
-            .map_err(|e| PatchbayError::Internal(e.to_string()))
+            .map(drop)
     }
 
     async fn clock_defaults(&self) -> Result<ClockDefaults, PatchbayError> {
@@ -1632,10 +1723,21 @@ impl PatchbayService for PatchbayBackend {
         value: DeviceParamValue,
         allow_disruptive: bool,
     ) -> Result<ParamView, PatchbayError> {
+        let op = ChangeOp::SetDeviceParam {
+            device: id.clone(),
+            path: path.clone(),
+            value,
+        };
+        self.commit_rpc(vec![op], allow_disruptive).await?;
+        // Source of truth is the device: the adapter confirmed the write
+        // by reading it back, and its mirror holds that value.
         self.inner
             .devices
-            .set_param(&id, &path, &value, allow_disruptive)
-            .await
+            .params(&id, &path)
+            .await?
+            .into_iter()
+            .find(|p| p.path == path)
+            .ok_or_else(|| PatchbayError::not_found("device param", &path))
     }
 
     async fn set_device_route(
@@ -1644,10 +1746,17 @@ impl PatchbayService for PatchbayBackend {
         output: DeviceChannel,
         source: Option<DeviceChannel>,
     ) -> Result<DeviceCrosspoint, PatchbayError> {
-        self.inner
-            .devices
-            .set_route(&id, &output, source.as_ref())
-            .await
+        let op = ChangeOp::SetDeviceRoute {
+            device: id.clone(),
+            output: output.clone(),
+            source,
+        };
+        self.commit_rpc(vec![op], false).await?;
+        let view = self.inner.devices.view(&id).await?;
+        view.routes
+            .into_iter()
+            .find(|c| c.output == output)
+            .ok_or_else(|| PatchbayError::not_found("device output", &output.label()))
     }
 
     async fn save_device_snapshot(
@@ -1681,6 +1790,7 @@ impl PatchbayService for PatchbayBackend {
             .devices
             .restore(&name, &only, true, allow_disruptive)
             .await
+            .map(|(report, _)| report)
     }
 
     async fn restore_device_snapshot(
@@ -1690,10 +1800,61 @@ impl PatchbayService for PatchbayBackend {
         dry_run: bool,
         allow_disruptive: bool,
     ) -> Result<DeviceRestoreReport, PatchbayError> {
-        self.inner
+        let (report, inverse) = self
+            .inner
             .devices
             .restore(&name, &only, dry_run, allow_disruptive)
-            .await
+            .await?;
+        let changes = report
+            .items
+            .iter()
+            .filter(|i| i.status == crate::proto::DeviceRestoreStatus::Applied)
+            .map(|i| format!("{} {}: {} → {}", report.device, i.path, i.current, i.target))
+            .collect();
+        self.record_change(
+            changes::RPC_ORIGIN,
+            format!("restore device snapshot '{name}'"),
+            changes,
+            inverse,
+        );
+        Ok(report)
+    }
+
+    // ── Changes: dry run, batch, journal, undo ──────────────────────
+
+    async fn plan_changes(&self, request: ChangeRequest) -> Result<ChangePlan, PatchbayError> {
+        tel::set(tel::CHANGE_DRY_RUN, true);
+        let policy = crate::server::plan::changes::Policy {
+            allow_disruptive: request.allow_disruptive,
+            missing: missing_of(&request),
+        };
+        Ok(self.plan_ops(&request.ops, policy).await)
+    }
+
+    async fn apply_changes(&self, request: ChangeRequest) -> Result<ChangeOutcome, PatchbayError> {
+        let missing = missing_of(&request);
+        Ok(self.commit(request, missing).await.outcome)
+    }
+
+    async fn preset_changes(
+        &self,
+        name: String,
+        exclusive: bool,
+    ) -> Result<ChangeRequest, PatchbayError> {
+        let preset = self
+            .inner
+            .presets
+            .preset(&name)
+            .ok_or_else(|| PatchbayError::not_found("preset", &name))?;
+        Ok(self.preset_request(&preset, exclusive))
+    }
+
+    async fn history(&self, limit: u32) -> Result<Vec<JournalEntry>, PatchbayError> {
+        Ok(self.history_entries(limit))
+    }
+
+    async fn undo(&self, request: UndoRequest) -> Result<ChangeOutcome, PatchbayError> {
+        self.undo_entries(request).await
     }
 
     async fn port_names(

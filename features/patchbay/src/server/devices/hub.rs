@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::device::{DeviceEvent, DeviceInfo, WriteGuard};
 use crate::proto::{
-    DeviceChannel, DeviceConfig, DeviceCrosspoint, DeviceEventKind, DeviceEventWire,
+    ChangeOp, DeviceChannel, DeviceConfig, DeviceCrosspoint, DeviceEventKind, DeviceEventWire,
     DeviceLinkState, DeviceParamValue, DeviceRestoreReport, DeviceRestoreStatus,
     DeviceSettingSnapshot, DeviceSnapshotInfo, DeviceSummary, DeviceView, FamilyInfo, ParamView,
     PatchbayError, path_in_prefix,
@@ -377,6 +377,24 @@ impl DeviceHub {
         Ok(wire::view(slot.summary(), &snap))
     }
 
+    /// The device as the change planner sees it: its canonical id, its
+    /// params (channel names included) and its routing, from the
+    /// adapter's current view.
+    pub(crate) async fn plan_state(
+        &self,
+        query: &str,
+    ) -> Result<crate::server::plan::changes::DeviceState, PatchbayError> {
+        let slot = Arc::clone(self.resolve(query)?);
+        let v = self.view(query).await?;
+        let names = self.name_params(&slot, &v);
+        Ok(crate::server::plan::changes::DeviceState {
+            id: v.summary.id.clone(),
+            input_groups: v.inputs.iter().map(|g| g.id.clone()).collect(),
+            params: v.params.into_iter().chain(names).collect(),
+            routes: v.routes,
+        })
+    }
+
     /// Fresh read of the whole device from the hardware.
     async fn fresh_view(&self, id: &str) -> Result<DeviceView, PatchbayError> {
         let slot = self.resolve(id)?;
@@ -561,13 +579,16 @@ impl DeviceHub {
     }
 
     /// Diff (`dry_run`) or restore a saved snapshot onto its device.
+    ///
+    /// Also returns the ops that put back every item it wrote (newest
+    /// first, on the device's canonical id), for the change journal.
     pub(crate) async fn restore(
         &self,
         name: &str,
         only: &[String],
         dry_run: bool,
         allow_disruptive: bool,
-    ) -> Result<DeviceRestoreReport, PatchbayError> {
+    ) -> Result<(DeviceRestoreReport, Vec<ChangeOp>), PatchbayError> {
         let snap = self
             .presets
             .device_snapshot(name)
@@ -580,6 +601,7 @@ impl DeviceHub {
         );
         let plan = planner::plan(&live, &snap, only, allow_disruptive);
         let mut items = Vec::with_capacity(plan.items.len());
+        let mut inverse = Vec::new();
         for p in plan.items {
             let mut item = p.item;
             if let (false, Some(op)) = (dry_run, p.op) {
@@ -596,7 +618,10 @@ impl DeviceHub {
                         .map_err(|e| wire::error(&e)),
                 };
                 match res {
-                    Ok(()) => item.status = DeviceRestoreStatus::Applied,
+                    Ok(()) => {
+                        item.status = DeviceRestoreStatus::Applied;
+                        inverse.extend(inverse_of(&live, &op));
+                    }
                     Err(e) => {
                         item.status = DeviceRestoreStatus::Failed;
                         item.error = e.to_string();
@@ -605,13 +630,44 @@ impl DeviceHub {
             }
             items.push(item);
         }
-        Ok(DeviceRestoreReport {
-            snapshot: snap.name,
-            device: snap.device,
-            dry_run,
-            unchanged: plan.unchanged,
-            items,
-        })
+        inverse.reverse();
+        Ok((
+            DeviceRestoreReport {
+                snapshot: snap.name,
+                device: snap.device,
+                dry_run,
+                unchanged: plan.unchanged,
+                items,
+            },
+            inverse,
+        ))
+    }
+}
+
+/// The op that puts `op`'s target back to what `live` held before it.
+fn inverse_of(live: &DeviceView, op: &DeviceOp) -> Option<ChangeOp> {
+    let device = live.summary.id.clone();
+    match op {
+        DeviceOp::Param { path, .. } => {
+            live.params
+                .iter()
+                .find(|p| p.path == *path)
+                .map(|p| ChangeOp::SetDeviceParam {
+                    device,
+                    path: path.clone(),
+                    value: p.value.clone(),
+                })
+        }
+        DeviceOp::Route { output, .. } => {
+            live.routes
+                .iter()
+                .find(|c| c.output == *output)
+                .map(|c| ChangeOp::SetDeviceRoute {
+                    device,
+                    output: output.clone(),
+                    source: c.source.clone(),
+                })
+        }
     }
 }
 

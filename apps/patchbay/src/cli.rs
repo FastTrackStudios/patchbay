@@ -8,6 +8,7 @@
 // into REAPER in 3" works without knowing `capture_23`.
 
 mod cli_bus;
+mod cli_changes;
 mod cli_device;
 mod cli_mix;
 mod cli_names;
@@ -18,8 +19,8 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 use patchbay::proto::services::patchbay_service::PatchbayServiceStreamClient;
 use patchbay::proto::{
-    DanteDevice, DanteStatus, GraphSnapshot, LatencyRule, NamedRoute, PatchbayServiceClient,
-    PortDirection, PwNode, RouteEndpoint, ServiceAction,
+    ChangeOp, DanteDevice, DanteStatus, GraphSnapshot, LatencyRule, NamedRoute,
+    PatchbayServiceClient, PortDirection, PresetLink, PwNode, RouteEndpoint, ServiceAction,
 };
 
 #[derive(Parser)]
@@ -78,9 +79,21 @@ enum Cmd {
     Links,
     /// Link an output to an input: `connect <node>:<port> <node>:<port>`
     /// (names or aliases on both sides).
-    Connect { output: String, input: String },
+    Connect {
+        output: String,
+        input: String,
+        /// Show the plan and stop.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Remove one link (same addressing as `connect`).
-    Disconnect { output: String, input: String },
+    Disconnect {
+        output: String,
+        input: String,
+        /// Show the plan and stop.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Link every numeric-suffix channel of one node into another 1:1.
     Connect1to1 {
         output_node: String,
@@ -140,6 +153,33 @@ enum Cmd {
     },
     /// Show or force the graph quantum (`auto` clears the force).
     Quantum { frames: Option<String> },
+    /// Apply a batch document of changes (device param sets, routes,
+    /// connects/disconnects, aliases) as ONE journal entry: everything is
+    /// validated and planned first, any blocked step refuses the whole
+    /// batch, and one `patchbay undo` reverts it.
+    ///
+    /// JSON, a list of ops or `{"label": …, "ops": [ … ]}`, each op
+    /// tagged by `op`: `connect` / `disconnect` `{link: {output_node,
+    /// output_port, input_node, input_port}}`, `set_route` `{route}`,
+    /// `remove_route` `{name}`, `set_alias` `{target, alias}`,
+    /// `set_device_param` `{device, path, value: {type, value}}` (a
+    /// `{"type": "text", "value": "-6 dB"}` value is read as the param's
+    /// kind), `set_device_route` `{device, output: {group, channel},
+    /// source}`, `force_quantum` `{frames}`. Or the same in styx, tagged by
+    /// variant name: `ops (@ForceQuantum{frames 128})`.
+    Apply(cli_changes::ApplyArgs),
+    /// The change journal, newest first: who changed what, and the
+    /// journal id `undo --to` takes.
+    History {
+        /// How many entries (0 = all the journal keeps).
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
+    /// Revert the newest change (or N, or everything from `--to <id>`)
+    /// by replaying the journaled inverses newest first. Refuses, and
+    /// says why, when an inverse no longer applies (a node vanished, a
+    /// device is offline).
+    Undo(cli_changes::UndoArgs),
     /// Managed systemd units (status, or `restart|start|stop <unit>`).
     #[command(alias = "service")]
     Services {
@@ -242,6 +282,9 @@ enum PresetCmd {
         name: String,
         #[arg(long)]
         exclusive: bool,
+        /// Show exactly which links would be added/removed and stop.
+        #[arg(long)]
+        dry_run: bool,
     },
     Delete {
         name: String,
@@ -255,6 +298,9 @@ enum AliasCmd {
     Set {
         target: String,
         alias: String,
+        /// Show the plan and stop.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -273,6 +319,9 @@ enum RouteCmd {
         /// Store it disabled (won't auto-connect until re-set enabled).
         #[arg(long)]
         disabled: bool,
+        /// Show the plan (the rule and the links it makes now) and stop.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Bank route: wire a whole output node to a whole input node 1:1
     /// by channel number (`out<N>`/`capture_N` → `in<N>`/`playback_N`), and keep
@@ -282,9 +331,15 @@ enum RouteCmd {
         name: String,
         output_node: String,
         input_node: String,
+        /// Show the plan (the rule and the links it makes now) and stop.
+        #[arg(long)]
+        dry_run: bool,
     },
     Remove {
         name: String,
+        /// Show the plan and stop.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Apply all enabled routes now; prints links created.
     Apply,
@@ -497,6 +552,31 @@ fn find_port(
         ),
         many => eyre::bail!("'{spec}' is ambiguous ({} ports match)", many.len()),
     }
+}
+
+/// The names of a link between two port ids, the form changes take.
+fn link_names(graph: &GraphSnapshot, out: u32, inp: u32) -> eyre::Result<PresetLink> {
+    let end = |id: u32| -> eyre::Result<(String, String)> {
+        let port = graph
+            .ports
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| eyre::eyre!("port {id} vanished"))?;
+        let node = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == port.node_id)
+            .ok_or_else(|| eyre::eyre!("node of port {id} vanished"))?;
+        Ok((node.name.clone(), port.name.clone()))
+    };
+    let (output_node, output_port) = end(out)?;
+    let (input_node, input_port) = end(inp)?;
+    Ok(PresetLink {
+        output_node,
+        output_port,
+        input_node,
+        input_port,
+    })
 }
 
 fn alias_map(entries: Vec<patchbay::proto::AliasEntry>) -> HashMap<String, String> {
@@ -906,27 +986,48 @@ async fn main() -> eyre::Result<()> {
                 );
             }
         }
-        Cmd::Connect { output, input } => {
+        Cmd::Connect {
+            output,
+            input,
+            dry_run,
+        } => {
             let g = ok_or_msg(c.graph().await)?;
             let aliases = alias_map(ok_or_msg(c.aliases().await)?);
             let out = find_port(&g, &aliases, &output, PortDirection::Output)?;
             let inp = find_port(&g, &aliases, &input, PortDirection::Input)?;
-            ok_or_msg(c.create_link(out, inp).await)?;
-            println!("linked {output} -> {input}");
+            let link = link_names(&g, out, inp)?;
+            let req = cli_changes::request(
+                vec![ChangeOp::Connect { link }],
+                format!("connect {output} → {input}"),
+            );
+            cli_changes::submit(&c, req, dry_run, cli.json).await?;
         }
-        Cmd::Disconnect { output, input } => {
+        Cmd::Disconnect {
+            output,
+            input,
+            dry_run,
+        } => {
             let g = ok_or_msg(c.graph().await)?;
             let aliases = alias_map(ok_or_msg(c.aliases().await)?);
             let out = find_port(&g, &aliases, &output, PortDirection::Output)?;
             let inp = find_port(&g, &aliases, &input, PortDirection::Input)?;
-            let link = g
+            if !g
                 .links
                 .iter()
-                .find(|l| l.output_port == out && l.input_port == inp)
-                .ok_or_else(|| eyre::eyre!("no link between {output} and {input}"))?;
-            ok_or_msg(c.destroy_link(link.id).await)?;
-            println!("unlinked {output} -> {input}");
+                .any(|l| l.output_port == out && l.input_port == inp)
+            {
+                eyre::bail!("no link between {output} and {input}");
+            }
+            let link = link_names(&g, out, inp)?;
+            let req = cli_changes::request(
+                vec![ChangeOp::Disconnect { link }],
+                format!("disconnect {output} → {input}"),
+            );
+            cli_changes::submit(&c, req, dry_run, cli.json).await?;
         }
+        Cmd::Apply(args) => cli_changes::apply(&c, args, cli.json).await?,
+        Cmd::History { limit } => cli_changes::history(&c, limit, cli.json).await?,
+        Cmd::Undo(args) => cli_changes::undo(&c, args, cli.json).await?,
         Cmd::Connect1to1 {
             output_node,
             input_node,
@@ -964,21 +1065,14 @@ async fn main() -> eyre::Result<()> {
                 let p = ok_or_msg(c.save_preset(name, String::new()).await)?;
                 println!("saved '{}' with {} link(s)", p.name, p.links.len());
             }
-            PresetCmd::Apply { name, exclusive } => {
-                let r = ok_or_msg(c.apply_preset(name, exclusive).await)?;
-                println!(
-                    "created {} / kept {} / removed {} / missing {}",
-                    r.created,
-                    r.existing,
-                    r.destroyed,
-                    r.missing.len()
-                );
-                for m in r.missing.iter().take(10) {
-                    println!(
-                        "  missing: {}:{} -> {}:{}",
-                        m.output_node, m.output_port, m.input_node, m.input_port
-                    );
-                }
+            PresetCmd::Apply {
+                name,
+                exclusive,
+                dry_run,
+            } => {
+                let mut req = ok_or_msg(c.preset_changes(name, exclusive).await)?;
+                req.origin = cli_changes::origin();
+                cli_changes::submit(&c, req, dry_run, cli.json).await?;
             }
             PresetCmd::Delete { name } => {
                 ok_or_msg(c.delete_preset(name.clone()).await)?;
@@ -996,9 +1090,14 @@ async fn main() -> eyre::Result<()> {
                     }
                 }
             }
-            AliasCmd::Set { target, alias } => {
-                ok_or_msg(c.set_alias(target.clone(), alias.clone()).await)?;
-                println!("{target} → {alias}");
+            AliasCmd::Set {
+                target,
+                alias,
+                dry_run,
+            } => {
+                let req =
+                    cli_changes::request(vec![ChangeOp::SetAlias { target, alias }], String::new());
+                cli_changes::submit(&c, req, dry_run, cli.json).await?;
             }
         },
         Cmd::Route { cmd } => match cmd {
@@ -1027,6 +1126,7 @@ async fn main() -> eyre::Result<()> {
                 from,
                 to,
                 disabled,
+                dry_run,
             } => {
                 let route = NamedRoute {
                     name: name.clone(),
@@ -1034,13 +1134,17 @@ async fn main() -> eyre::Result<()> {
                     to: parse_endpoint(&to),
                     enabled: !disabled,
                 };
-                ok_or_msg(c.set_route(route).await)?;
-                println!("route '{name}' set");
+                let req = cli_changes::request(
+                    vec![ChangeOp::SetRoute { route }],
+                    format!("route set '{name}'"),
+                );
+                cli_changes::submit(&c, req, dry_run, cli.json).await?;
             }
             RouteCmd::Bank {
                 name,
                 output_node,
                 input_node,
+                dry_run,
             } => {
                 let route = NamedRoute {
                     name: name.clone(),
@@ -1054,12 +1158,21 @@ async fn main() -> eyre::Result<()> {
                     },
                     enabled: true,
                 };
-                ok_or_msg(c.set_route(route).await)?;
-                println!("bank route '{name}' set (whole-node 1:1)");
+                let req = cli_changes::request(
+                    vec![ChangeOp::SetRoute { route }],
+                    format!("route bank '{name}' (whole-node 1:1)"),
+                );
+                cli_changes::submit(&c, req, dry_run, cli.json).await?;
             }
-            RouteCmd::Remove { name } => {
-                ok_or_msg(c.delete_route(name.clone()).await)?;
-                println!("route '{name}' removed");
+            RouteCmd::Remove { name, dry_run } => {
+                if !ok_or_msg(c.routes().await)?.iter().any(|r| r.name == name) {
+                    eyre::bail!("no route '{name}' (try `patchbay route list`)");
+                }
+                let req = cli_changes::request(
+                    vec![ChangeOp::RemoveRoute { name: name.clone() }],
+                    format!("route remove '{name}'"),
+                );
+                cli_changes::submit(&c, req, dry_run, cli.json).await?;
             }
             RouteCmd::Apply => {
                 let n = ok_or_msg(c.apply_routes().await)?;
@@ -1102,15 +1215,9 @@ async fn main() -> eyre::Result<()> {
             }
             Some(f) => {
                 let frames = if f == "auto" { 0 } else { f.parse()? };
-                ok_or_msg(c.force_quantum(frames).await)?;
-                println!(
-                    "force-quantum = {}",
-                    if frames == 0 {
-                        "auto".into()
-                    } else {
-                        frames.to_string()
-                    }
-                );
+                let req =
+                    cli_changes::request(vec![ChangeOp::ForceQuantum { frames }], String::new());
+                cli_changes::submit(&c, req, false, cli.json).await?;
             }
         },
         Cmd::Services { action, unit } => match (action.as_deref(), unit) {

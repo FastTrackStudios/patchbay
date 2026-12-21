@@ -8,6 +8,7 @@
 //! Everything a GUI needs goes over [`PatchbayService`] — the engine is
 //! 100% headless and every UI (desktop, browser, tablet) is a vox remote.
 
+mod changes;
 mod devices;
 mod mixes;
 mod naming;
@@ -15,6 +16,7 @@ mod types;
 
 pub mod services;
 
+pub use changes::*;
 pub use devices::*;
 pub use mixes::*;
 pub use naming::*;

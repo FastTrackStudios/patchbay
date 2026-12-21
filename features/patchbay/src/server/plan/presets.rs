@@ -7,79 +7,66 @@
 //! `exclusive` additionally tears down live links the preset doesn't
 //! contain. That is the one destructive operation in the whole crate, so
 //! it is planned here where it can be tested exhaustively rather than
-//! decided inline against a live graph.
+//! decided inline against a live graph, and every link it removes is
+//! journaled with the inverse that puts it back.
 
 use std::collections::HashSet;
 
-use crate::proto::{ApplyReport, PresetLink, RoutingPreset};
+use crate::proto::{ApplyReport, ChangeOp, ChangePlan, PresetLink, RoutingPreset, StepStatus};
 
-use crate::server::engine::Command;
+use crate::server::plan::changes::links_by_names;
 use crate::server::store::GraphStore;
 
-/// What applying a preset would do.
-#[derive(Debug, Default, PartialEq)]
-pub(crate) struct PresetPlan {
-    /// Creates first, then (in exclusive mode) destroys.
-    pub commands: Vec<Command>,
-    /// Counts + the links whose endpoints aren't in the graph.
-    pub report: ApplyReport,
+/// The ops applying `preset` asks for: a `Connect` for every remembered
+/// link and, in `exclusive` mode, a `Disconnect` for every live link the
+/// preset does not name.
+///
+/// The change planner decides what each one does (a link already there
+/// is unchanged, one whose endpoints are absent is skipped), so a dry
+/// run and an apply read the same plan. Plan it with `Missing::Skip`:
+/// absent endpoints are reported, not fatal.
+pub(crate) fn ops(store: &GraphStore, preset: &RoutingPreset, exclusive: bool) -> Vec<ChangeOp> {
+    let connects = preset
+        .links
+        .iter()
+        .map(|link| ChangeOp::Connect { link: link.clone() });
+    let mut extras: Vec<PresetLink> = if exclusive {
+        let wanted: HashSet<&PresetLink> = preset.links.iter().collect();
+        links_by_names(store)
+            .filter(|l| !wanted.contains(l))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // Deterministic order so the plan reads the same every time.
+    extras.sort_by_key(crate::proto::link_label);
+    extras.dedup();
+    connects
+        .chain(extras.into_iter().map(|link| ChangeOp::Disconnect { link }))
+        .collect()
 }
 
-/// Plan `preset` against the live graph.
-///
-/// Pure and idempotent: re-planning against the resulting graph yields
-/// no commands and moves every link from `created` to `existing`.
-pub(crate) fn plan(store: &GraphStore, preset: &RoutingPreset, exclusive: bool) -> PresetPlan {
-    let mut out = PresetPlan::default();
-
-    for link in &preset.links {
-        let resolved = store
-            .port_by_names(&link.output_node, &link.output_port)
-            .zip(store.port_by_names(&link.input_node, &link.input_port));
-        let Some((out_port, in_port)) = resolved else {
-            out.report.missing.push(link.clone());
-            continue;
-        };
-        if store.link_between(out_port, in_port).is_some() {
-            out.report.existing = out.report.existing.saturating_add(1);
-            continue;
+/// The preset report of a plan made from [`ops`].
+#[must_use]
+pub(crate) fn report(plan: &ChangePlan) -> ApplyReport {
+    let mut out = ApplyReport::default();
+    for step in &plan.steps {
+        match (&step.op, step.status) {
+            (ChangeOp::Connect { .. }, StepStatus::Change) => {
+                out.created = out.created.saturating_add(1);
+            }
+            (ChangeOp::Connect { .. }, StepStatus::Unchanged) => {
+                out.existing = out.existing.saturating_add(1);
+            }
+            (ChangeOp::Connect { link }, StepStatus::Skipped | StepStatus::Blocked) => {
+                out.missing.push(link.clone());
+            }
+            (ChangeOp::Disconnect { .. }, StepStatus::Change) => {
+                out.destroyed = out.destroyed.saturating_add(1);
+            }
+            _ => {}
         }
-        let (Some(on), Some(inn)) = (store.node_of_port(out_port), store.node_of_port(in_port))
-        else {
-            out.report.missing.push(link.clone());
-            continue;
-        };
-        out.commands.push(Command::CreateLink {
-            output_node: on.id,
-            output_port: out_port,
-            input_node: inn.id,
-            input_port: in_port,
-        });
-        out.report.created = out.report.created.saturating_add(1);
     }
-
-    if exclusive {
-        let wanted: HashSet<&PresetLink> = preset.links.iter().collect();
-        // Deterministic order so a test can assert on the command list.
-        let mut extras: Vec<u32> = store
-            .links
-            .values()
-            .filter_map(|l| {
-                let named = PresetLink {
-                    output_node: store.nodes.get(&l.output_node)?.name.clone(),
-                    output_port: store.ports.get(&l.output_port)?.name.clone(),
-                    input_node: store.nodes.get(&l.input_node)?.name.clone(),
-                    input_port: store.ports.get(&l.input_port)?.name.clone(),
-                };
-                (!wanted.contains(&named)).then_some(l.id)
-            })
-            .collect();
-        extras.sort_unstable();
-        out.report.destroyed = u32::try_from(extras.len()).unwrap_or(u32::MAX);
-        out.commands
-            .extend(extras.into_iter().map(|id| Command::DestroyLink { id }));
-    }
-
     out
 }
 
@@ -87,6 +74,7 @@ pub(crate) fn plan(store: &GraphStore, preset: &RoutingPreset, exclusive: bool) 
 mod tests {
     use super::*;
     use crate::proto::PortDirection;
+    use crate::server::plan::changes::{self, Missing, Policy, World};
     use crate::server::plan::fixtures::{insert_link, node, port, store_with};
 
     fn preset(links: &[PresetLink]) -> RoutingPreset {
@@ -119,22 +107,33 @@ mod tests {
         )
     }
 
+    /// Plan a preset the way the service does.
+    fn plan(store: &GraphStore, p: &RoutingPreset, exclusive: bool) -> ChangePlan {
+        changes::plan(
+            &mut World::default().with_graph(store),
+            &ops(store, p, exclusive),
+            Policy {
+                allow_disruptive: false,
+                missing: Missing::Skip,
+            },
+        )
+    }
+
+    fn changes_of(plan: &ChangePlan) -> Vec<ChangeOp> {
+        plan.with(StepStatus::Change)
+            .map(|s| s.op.clone())
+            .collect()
+    }
+
     #[test]
     fn creates_links_whose_endpoints_are_live() {
-        let p = preset(&[plink("REAPER", "out1", "Inferno sink", "playback_1")]);
-        let out = plan(&rig(), &p, false);
-        assert_eq!(out.report.created, 1);
-        assert_eq!(out.report.existing, 0);
-        assert!(out.report.missing.is_empty());
-        assert_eq!(
-            out.commands,
-            vec![Command::CreateLink {
-                output_node: 1,
-                output_port: 10,
-                input_node: 2,
-                input_port: 20,
-            }]
-        );
+        let link = plink("REAPER", "out1", "Inferno sink", "playback_1");
+        let out = plan(&rig(), &preset(std::slice::from_ref(&link)), false);
+        let r = report(&out);
+        assert_eq!(r.created, 1);
+        assert_eq!(r.existing, 0);
+        assert!(r.missing.is_empty());
+        assert_eq!(changes_of(&out), vec![ChangeOp::Connect { link }]);
     }
 
     #[test]
@@ -144,26 +143,29 @@ mod tests {
             plink("REAPER", "out99", "Inferno sink", "playback_99"),
         ]);
         let out = plan(&rig(), &p, false);
-        assert_eq!(out.report.created, 1, "the live half still applies");
-        assert_eq!(out.report.missing.len(), 1);
-        assert_eq!(out.report.missing[0].output_port, "out99");
+        assert!(!out.is_blocked(), "a preset over half a rig still applies");
+        let r = report(&out);
+        assert_eq!(r.created, 1, "the live half still applies");
+        assert_eq!(r.missing.len(), 1);
+        assert_eq!(r.missing[0].output_port, "out99");
     }
 
     #[test]
-    fn an_existing_link_counts_as_existing_and_sends_nothing() {
+    fn an_existing_link_counts_as_existing_and_changes_nothing() {
         let mut store = rig();
         insert_link(&mut store, 50, 10, 20);
 
         let p = preset(&[plink("REAPER", "out1", "Inferno sink", "playback_1")]);
         let out = plan(&store, &p, false);
-        assert_eq!(out.report.existing, 1);
-        assert_eq!(out.report.created, 0);
-        assert!(out.commands.is_empty());
+        let r = report(&out);
+        assert_eq!(r.existing, 1);
+        assert_eq!(r.created, 0);
+        assert!(changes_of(&out).is_empty());
     }
 
     /// Exclusive mode is the only destructive path in the crate. It must
     /// destroy exactly the links the preset does NOT name — never the
-    /// ones it does.
+    /// ones it does — and each removal is put back by its inverse.
     #[test]
     fn exclusive_destroys_only_links_outside_the_preset() {
         let mut store = rig();
@@ -172,14 +174,19 @@ mod tests {
         // Preset names only the first link.
         let p = preset(&[plink("REAPER", "out1", "Inferno sink", "playback_1")]);
         let out = plan(&store, &p, true);
+        let r = report(&out);
 
-        assert_eq!(out.report.existing, 1, "the named link is kept");
-        assert_eq!(out.report.destroyed, 1);
+        assert_eq!(r.existing, 1, "the named link is kept");
+        assert_eq!(r.destroyed, 1);
+        let extra = plink("REAPER", "out2", "Inferno sink", "playback_2");
         assert_eq!(
-            out.commands,
-            vec![Command::DestroyLink { id: 51 }],
+            changes_of(&out),
+            vec![ChangeOp::Disconnect {
+                link: extra.clone()
+            }],
             "only the unnamed link is torn down"
         );
+        assert_eq!(out.inverse(), vec![ChangeOp::Connect { link: extra }]);
     }
 
     #[test]
@@ -189,11 +196,11 @@ mod tests {
 
         let p = preset(&[plink("REAPER", "out1", "Inferno sink", "playback_1")]);
         let out = plan(&store, &p, false);
-        assert_eq!(out.report.destroyed, 0);
+        assert_eq!(report(&out).destroyed, 0);
         assert!(
-            out.commands
+            out.steps
                 .iter()
-                .all(|c| !matches!(c, Command::DestroyLink { .. }))
+                .all(|s| !matches!(s.op, ChangeOp::Disconnect { .. }))
         );
     }
 
@@ -205,8 +212,13 @@ mod tests {
         insert_link(&mut store, 50, 10, 20);
 
         let out = plan(&store, &preset(&[]), true);
-        assert_eq!(out.report.destroyed, 1);
-        assert_eq!(out.commands, vec![Command::DestroyLink { id: 50 }]);
+        assert_eq!(report(&out).destroyed, 1);
+        assert_eq!(
+            changes_of(&out),
+            vec![ChangeOp::Disconnect {
+                link: plink("REAPER", "out1", "Inferno sink", "playback_1")
+            }]
+        );
     }
 
     #[test]
@@ -214,15 +226,15 @@ mod tests {
         let store = rig();
         let p = preset(&[plink("REAPER", "out1", "Inferno sink", "playback_1")]);
         let first = plan(&store, &p, false);
-        assert_eq!(first.report.created, 1);
+        assert_eq!(report(&first).created, 1);
 
         // Apply the plan's effect, then re-plan.
         let mut after = store;
         insert_link(&mut after, 50, 10, 20);
 
         let second = plan(&after, &p, false);
-        assert!(second.commands.is_empty());
-        assert_eq!(second.report.existing, 1);
-        assert_eq!(second.report.created, 0);
+        assert!(changes_of(&second).is_empty());
+        assert_eq!(report(&second).existing, 1);
+        assert_eq!(report(&second).created, 0);
     }
 }

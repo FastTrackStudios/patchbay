@@ -79,6 +79,9 @@ pub mod patchbay_service {
     // which collide with the macro's own items of the same names
     // (`ambiguous_import_visibilities`, rust-lang/rust#149145).
     use super::PatchbayError;
+    use crate::proto::changes::{
+        ChangeOutcome, ChangePlan, ChangeRequest, JournalEntry, UndoRequest,
+    };
     use crate::proto::devices::{
         DeviceChannel, DeviceCrosspoint, DeviceEventWire, DeviceParamValue, DeviceRestoreReport,
         DeviceSnapshotInfo, DeviceSummary, DeviceView, FamilyInfo, ParamView,
@@ -647,6 +650,40 @@ pub mod patchbay_service {
             dry_run: bool,
             allow_disruptive: bool,
         ) -> Result<DeviceRestoreReport, PatchbayError>;
+
+        // ── Changes: dry run, batch, journal, undo ───────────────────
+
+        /// What applying `request` would do right now: every link added
+        /// or removed and every value old → new, step by step, with the
+        /// reason a step is skipped or would refuse the request. Writes
+        /// nothing.
+        async fn plan_changes(&self, request: ChangeRequest) -> Result<ChangePlan, PatchbayError>;
+
+        /// Re-plan `request` against the live rig and, unless a step is
+        /// blocked, execute its changes and journal them as ONE entry
+        /// (so one `undo` reverts the whole batch). A blocked plan comes
+        /// back with `applied: false` and nothing touched.
+        async fn apply_changes(
+            &self,
+            request: ChangeRequest,
+        ) -> Result<ChangeOutcome, PatchbayError>;
+
+        /// The request applying preset `name` makes now (its links; with
+        /// `exclusive`, the removal of every other link). Plan it with
+        /// `plan_changes` for a dry run, apply it with `apply_changes`.
+        async fn preset_changes(
+            &self,
+            name: String,
+            exclusive: bool,
+        ) -> Result<ChangeRequest, PatchbayError>;
+
+        /// The newest `limit` journal entries (0 = all), newest first.
+        async fn history(&self, limit: u32) -> Result<Vec<JournalEntry>, PatchbayError>;
+
+        /// Revert journal entries by replaying their inverses newest
+        /// first. Refused (`applied: false`, the blocked steps saying
+        /// why) when an inverse no longer applies, e.g. a node vanished.
+        async fn undo(&self, request: UndoRequest) -> Result<ChangeOutcome, PatchbayError>;
 
         // ── Derived port names ───────────────────────────────────────
 

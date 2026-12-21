@@ -12,6 +12,7 @@ mod canvas;
 mod dante_grid;
 mod devices;
 mod families;
+mod history;
 mod hosts;
 mod icons;
 mod layout;
