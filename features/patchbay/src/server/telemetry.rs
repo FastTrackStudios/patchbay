@@ -106,3 +106,17 @@ pub(crate) const STREAMS_LISTED: &str = "patchbay.streams.listed";
 pub(crate) const STREAM_INDEX: &str = "patchbay.stream.index";
 /// `node.name` of the sink it is being moved to.
 pub(crate) const STREAM_TARGET_SINK: &str = "patchbay.stream.target_sink";
+
+// ── Changes (plan / apply / undo, the journal) ──────────────────────
+/// Who asked for the change (`cli:cody`, `rpc`).
+pub(crate) const CHANGE_ORIGIN: &str = "patchbay.change.origin";
+/// Steps in the plan.
+pub(crate) const CHANGE_STEPS: &str = "patchbay.change.steps";
+/// Steps that refused the request.
+pub(crate) const CHANGE_BLOCKED: &str = "patchbay.change.blocked";
+/// Changes executed.
+pub(crate) const CHANGE_CHANGED: &str = "patchbay.change.changed";
+/// The journal entry recorded.
+pub(crate) const CHANGE_JOURNAL_ID: &str = "patchbay.change.journal_id";
+/// The request was a dry run (plan only).
+pub(crate) const CHANGE_DRY_RUN: &str = "patchbay.change.dry_run";

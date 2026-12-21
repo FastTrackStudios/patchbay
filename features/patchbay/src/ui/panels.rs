@@ -170,6 +170,7 @@ pub fn SidePanel() -> Element {
             }
             ViewsPanel {}
             VirtualSinksPanel {}
+            crate::ui::history::HistoryPanel {}
             Inspector {}
         }
     }

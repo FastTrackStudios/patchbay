@@ -9,6 +9,7 @@
 //!
 //! Apps depend on this facade (or `patchbay-ui`), never on internals.
 
+mod batch;
 mod boot;
 mod capture;
 pub mod chanmap;
@@ -20,6 +21,7 @@ mod engine;
 mod enrich;
 mod icons;
 mod input_buses;
+mod journal;
 mod latency;
 mod meters;
 mod mixes;
@@ -37,6 +39,7 @@ mod telemetry;
 mod units;
 
 pub use crate::proto;
+pub use batch::parse_batch;
 pub use boot::{
     DEFAULT_ADDR, Engine, EngineError, EngineMode, EngineOptions, IfTaken, MakePermissions, dial,
     listen_addr, runtime, spawn,

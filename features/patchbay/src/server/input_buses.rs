@@ -104,6 +104,15 @@ pub(crate) fn add(ctx: &Ctx<'_>, bus: InputBus) -> Result<InputBus, PatchbayErro
     Ok(bus)
 }
 
+/// Put `bus`'s config back exactly as given (undo of a bus edit):
+/// replace the bus of that name, or add it, then create its node if it
+/// isn't live.
+pub(crate) fn put(ctx: &Ctx<'_>, bus: InputBus) -> Result<InputBus, PatchbayError> {
+    let bus = save(ctx.presets, bus)?;
+    ensure(ctx);
+    Ok(bus)
+}
+
 /// The live node of a bus — only ever one patchbay tagged.
 fn live_node(store: &GraphStore, bus: &str) -> Option<u32> {
     let name = input_bus_node_name(bus);

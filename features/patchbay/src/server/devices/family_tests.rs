@@ -263,15 +263,28 @@ async fn the_hub_runs_a_registered_family() {
     hub.set_param(&id, LEVEL, &DeviceParamValue::Level(-20.0), false)
         .await
         .unwrap();
-    let diff = hub.restore("show", &[], true, false).await.unwrap();
+    let (diff, none) = hub.restore("show", &[], true, false).await.unwrap();
     assert_eq!(diff.count(DeviceRestoreStatus::Planned), 1, "{diff:?}");
+    assert!(
+        none.is_empty(),
+        "a diff writes nothing, so has nothing to undo"
+    );
     assert!(
         (desk.level() + 20.0).abs() < 1e-9,
         "a diff wrote to the device"
     );
-    let done = hub.restore("show", &[], false, false).await.unwrap();
+    let (done, inverse) = hub.restore("show", &[], false, false).await.unwrap();
     assert_eq!(done.count(DeviceRestoreStatus::Applied), 1, "{done:?}");
     assert!((desk.level() + 6.0).abs() < 1e-9);
+    assert_eq!(
+        inverse,
+        vec![crate::proto::ChangeOp::SetDeviceParam {
+            device: id.clone(),
+            path: LEVEL.to_owned(),
+            value: DeviceParamValue::Level(-20.0),
+        }],
+        "the restore is put back by the value it overwrote"
+    );
 
     // Offline, then back: the hub reconnects through the family.
     let _ = desk.events.send(DeviceEvent::Offline);
