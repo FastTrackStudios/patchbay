@@ -309,6 +309,31 @@ pub(crate) fn bind_pair(
     save(ctx.presets, b)
 }
 
+/// Put a configured bus's slots and pairs back to `target`'s (a rig
+/// scene's), keeping the bus's own shape (channels, numbering). A slot
+/// whose source changes loses its live link first, exactly like a rebind;
+/// sources are taken as saved (they were pinned when first bound).
+pub(crate) fn restore(ctx: &Ctx<'_>, target: &InputBus) -> Result<InputBus, PatchbayError> {
+    let live = find(ctx.presets, &target.name)?;
+    let source_of = |bus: &InputBus, slot: u32| {
+        bus.slot(slot)
+            .filter(|s| s.is_bound())
+            .map(|s| s.source.clone())
+    };
+    live.slots
+        .iter()
+        .filter(|s| s.is_bound() && source_of(target, s.slot) != source_of(&live, s.slot))
+        .for_each(|s| unlink_slot(ctx, &live.name, s.slot));
+    save(
+        ctx.presets,
+        InputBus {
+            slots: target.slots.clone(),
+            pairs: target.pairs.clone(),
+            ..live
+        },
+    )
+}
+
 /// Name one bus's slots from `names` (`channel → chanmap label`) and add
 /// inferred L/R pairs for slots not already paired. Returns slots named.
 fn import_into(bus: &mut InputBus, names: &std::collections::BTreeMap<u32, String>) -> u32 {

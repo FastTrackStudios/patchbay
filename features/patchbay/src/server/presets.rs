@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use crate::proto::{
     AliasEntry, CanvasView, ColorEntry, DanteDeviceConfig, DeviceConfig, DeviceSettingSnapshot,
-    InputBus, MixConfig, NamedRoute, PresetLink, RoutingPreset, VirtualSink,
+    InputBus, MixConfig, NamedRoute, PresetLink, RigScene, RoutingPreset, VirtualSink,
 };
 use facet::Facet;
 use parking_lot::Mutex;
@@ -76,6 +76,11 @@ struct FileFormat {
     #[serde(default)]
     #[facet(default)]
     channel_names: Vec<crate::proto::ChannelNameEntry>,
+    /// Rig scenes: clock, device snapshots (by name), buses, routes and
+    /// links under one name.
+    #[serde(default)]
+    #[facet(default)]
+    scenes: Vec<RigScene>,
 }
 
 /// Listening address for the RPC + browser remote.
@@ -544,6 +549,49 @@ impl PresetStore {
         removed
     }
 
+    pub fn scenes(&self) -> Vec<RigScene> {
+        self.data.lock().scenes.clone()
+    }
+
+    pub fn scene(&self, name: &str) -> Option<RigScene> {
+        self.data
+            .lock()
+            .scenes
+            .iter()
+            .find(|s| s.name == name)
+            .cloned()
+    }
+
+    /// Upsert a scene (by `name`).
+    pub fn save_scene(&self, scene: RigScene) {
+        let mut data = self.data.lock();
+        upsert_by(&mut data.scenes, |s| s.name.clone(), scene);
+        self.persist(&data);
+    }
+
+    /// Remove a scene and the device snapshots it owns that no other
+    /// scene references, in one persist. Returns the scene removed.
+    pub fn delete_scene(&self, name: &str) -> Option<RigScene> {
+        let mut data = self.data.lock();
+        let at = data.scenes.iter().position(|s| s.name == name)?;
+        let scene = data.scenes.remove(at);
+        let referenced: std::collections::HashSet<String> = data
+            .scenes
+            .iter()
+            .flat_map(|s| s.devices.iter().map(|d| d.snapshot.clone()))
+            .collect();
+        let owned: std::collections::HashSet<&str> = scene
+            .devices
+            .iter()
+            .filter(|d| d.owned && !referenced.contains(&d.snapshot))
+            .map(|d| d.snapshot.as_str())
+            .collect();
+        data.device_snapshots
+            .retain(|s| !owned.contains(s.name.as_str()));
+        self.persist(&data);
+        Some(scene)
+    }
+
     pub fn delete_device_snapshot(&self, name: &str) -> bool {
         let mut data = self.data.lock();
         let removed = remove_where(&mut data.device_snapshots, |s| s.name == name);
@@ -977,12 +1025,152 @@ mod styx_roundtrip {
                 }],
                 enabled: None,
             }],
+            scenes: vec![sample_scene("Tracking"), bare_scene("Clock only")],
         };
 
         let styx = facet_styx::to_string(&original).expect("serialize");
         let parsed: FileFormat =
             facet_styx::from_str(&styx).unwrap_or_else(|e| panic!("parse: {e:?}\n{styx}"));
         assert_eq!(original, parsed, "styx round-trip must be lossless\n{styx}");
+    }
+
+    /// A scene with every section, absent and empty parts mixed.
+    fn sample_scene(name: &str) -> RigScene {
+        use crate::proto::{
+            BusSlot, ClockDefaults, RouteEndpoint, SceneBus, SceneClock, SceneDevice, SceneLinks,
+            SlotPair,
+        };
+        RigScene {
+            name: name.into(),
+            description: "drums + vox".into(),
+            created: 1_766_000_000,
+            clock: Some(SceneClock {
+                force_quantum: 128,
+                defaults: Some(ClockDefaults {
+                    quantum: 256,
+                    min_quantum: 32,
+                    max_quantum: 0,
+                }),
+            }),
+            devices: vec![SceneDevice {
+                device: "antelope:galaxy32:1".into(),
+                snapshot: format!("{name}@galaxy32"),
+                owned: true,
+            }],
+            buses: Some(vec![SceneBus {
+                bus: "Studio Inputs".into(),
+                slots: vec![BusSlot {
+                    slot: 3,
+                    name: "Vox".into(),
+                    source: RouteEndpoint {
+                        node: "Galaxy 32".into(),
+                        port: "capture_AUX4".into(),
+                    },
+                }],
+                pairs: vec![SlotPair {
+                    left: 11,
+                    right: 12,
+                }],
+            }]),
+            routes: Some(Vec::new()),
+            links: Some(SceneLinks {
+                preset: String::new(),
+                links: vec![PresetLink {
+                    output_node: "REAPER".into(),
+                    output_port: "out1".into(),
+                    input_node: "TF".into(),
+                    input_port: "in_1".into(),
+                }],
+                exclusive: true,
+            }),
+        }
+    }
+
+    fn bare_scene(name: &str) -> RigScene {
+        RigScene {
+            name: name.into(),
+            description: String::new(),
+            created: 0,
+            clock: Some(crate::proto::SceneClock::default()),
+            devices: Vec::new(),
+            buses: None,
+            routes: None,
+            links: None,
+        }
+    }
+
+    /// Deleting a scene takes the device snapshots it captured with it —
+    /// unless another scene still references one — and never a snapshot
+    /// it only referenced.
+    #[test]
+    fn delete_scene_removes_only_unshared_owned_snapshots() {
+        let path = std::env::temp_dir().join(format!(
+            "patchbay-scenes-{}-{:?}.styx",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        drop(std::fs::remove_file(&path));
+        let store = PresetStore {
+            path: path.clone(),
+            data: Mutex::new(FileFormat::default()),
+            degraded: false,
+        };
+        let snap = |n: &str| DeviceSettingSnapshot {
+            name: n.into(),
+            device: "antelope:galaxy32:1".into(),
+            created: 0,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            params: Vec::new(),
+            routes: Vec::new(),
+        };
+        for n in ["A@galaxy32", "B@galaxy32", "manual"] {
+            store.save_device_snapshot(snap(n));
+        }
+        let mut a = sample_scene("A");
+        a.devices.push(crate::proto::SceneDevice {
+            device: "antelope:galaxy32:1".into(),
+            snapshot: "manual".into(),
+            owned: false,
+        });
+        let mut b = sample_scene("B");
+        b.devices.push(crate::proto::SceneDevice {
+            device: "antelope:galaxy32:1".into(),
+            snapshot: "A@galaxy32".into(),
+            owned: false,
+        });
+        store.save_scene(a);
+        store.save_scene(b);
+
+        assert!(store.delete_scene("A").is_some());
+        let left: Vec<String> = store
+            .device_snapshots()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(
+            left,
+            ["A@galaxy32", "B@galaxy32", "manual"],
+            "A@ still used by B"
+        );
+
+        assert!(store.delete_scene("B").is_some());
+        let left: Vec<String> = store
+            .device_snapshots()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(
+            left,
+            ["A@galaxy32", "manual"],
+            "B only referenced A@galaxy32: it stays, a plain snapshot now"
+        );
+        assert!(store.delete_scene("B").is_none());
+
+        let text = std::fs::read_to_string(&path).expect("persisted");
+        let reread: FileFormat = facet_styx::from_str(&text).expect("reparse");
+        assert!(reread.scenes.is_empty());
+        drop(std::fs::remove_file(&path));
     }
 
     #[test]
