@@ -52,7 +52,7 @@ model into Facet wire types (see [In the app](#in-the-app-hub-rpc-cli-ui)).
 
 The adapter talks to Antelope's Manager Server, the vendor daemon, over JSON
 on TCP. Everything below was verified on a Galaxy32 with fw 8.24 and Manager
-Server 1.8.19. For the full protocol, see the `antelope-galaxy32-linux` repo
+Server 1.8.19. For the full protocol, see the `open-antelope` repo (github.com/Codys-Wright/open-antelope)
 (`docs/PROTOCOL.md` and `notes/2026-09-18_live-session-1.md`).
 
 Its own crate and Architect extension (`features/patchbay/antelope`,
