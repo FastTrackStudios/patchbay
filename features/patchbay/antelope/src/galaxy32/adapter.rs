@@ -17,8 +17,8 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use patchbay::device::{
     ChannelRef, Crosspoint, DeviceAdapter, DeviceError, DeviceEvent, DeviceId, DeviceInfo,
-    DeviceSnapshot, MirrorUpdate, Param, ParamValue, PortGroup, Transport, WriteGuard, apply_event,
-    diff_events,
+    DeviceMeters, DeviceSnapshot, MirrorUpdate, Param, ParamValue, PortGroup, Transport,
+    WriteGuard, apply_event, diff_events,
 };
 use serde_json::Value;
 use tokio::sync::broadcast;
@@ -26,6 +26,7 @@ use tokio::task::JoinHandle;
 
 use super::afx::{AfxCatalog, AfxConfig};
 use super::cyclic::{self, CyclicParam, CyclicTarget};
+use super::meters;
 use super::ops::{AfxSlot, DeviceState, Galaxy32, MonitorToggle, RouteSlot, monitor_toggle_call};
 use super::params::{
     self, Catalog, ParamPath, StripField, TrimBank, afx_effect_path, afx_field_kind,
@@ -33,6 +34,7 @@ use super::params::{
     notification_events, page_crosspoints, reverb_path, state_events, state_params, strip_path,
     strip_value, surround_eq_path, surround_path, trim_control_path, trim_path,
 };
+use super::refresh::{FAST, Schedule, Section};
 use super::sections::{
     self, MicEmulation, SurroundBand, SurroundChannel, afx_bypass_call, cyclic_call,
     mic_emulation_call, panning_law_call, stereo_link_call, surround_call,
@@ -64,21 +66,35 @@ struct AfxState {
 
 type AfxShared = Arc<Mutex<AfxState>>;
 
-/// How long the sections that change rarely (panning law, mic emulation,
-/// surround, HDX, AFX configs) are served from the last read. They are
-/// ~20 reads; the router and mixers are re-read every [`MIRROR_REFRESH`].
-const SLOW_REFRESH: Duration = Duration::from_secs(60);
+/// How often the mirror task wakes to re-read what is due (see
+/// [`super::refresh`]: routing every tick, the event-driven sections once
+/// a minute). Routing writes by other clients (the Antelope panel) are not
+/// reliably notified, so this is how they are noticed — and emitted as
+/// events.
+const MIRROR_REFRESH: Duration = FAST;
 
-/// The last read of the rarely-changing sections.
-struct SlowParams {
-    read_at: tokio::time::Instant,
-    params: Vec<(String, ParamValue)>,
+/// What a mirror refresh reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refresh {
+    /// Everything, now: an explicit fresh read (`snapshot`).
+    Full,
+    /// Everything, unless another caller filled the mirror while this
+    /// one waited for the lock (`current` on a stale mirror).
+    IfStale,
+    /// Only the sections that are due (the mirror task's tick); all of
+    /// them when there is no mirror.
+    Due,
 }
 
-/// How often the mirror is re-read from the device. Routing writes by
-/// other clients (the Antelope panel) are never notified, so this is how
-/// they are noticed — and emitted as events.
-const MIRROR_REFRESH: Duration = Duration::from_secs(5);
+/// What one refresh read from the device.
+struct Fresh {
+    /// The router, when [`Section::Routing`] was read.
+    routes: Option<Vec<Crosspoint>>,
+    /// Each section read, with its params.
+    sections: Vec<(Section, Vec<Param>)>,
+    /// Monitor, clock, gains: from the cyclic state, every time (free).
+    free: Vec<Param>,
+}
 
 struct Inner {
     dev: Galaxy32,
@@ -89,8 +105,8 @@ struct Inner {
     afx: AfxCatalog,
     catalog: Catalog,
     afx_state: AfxShared,
-    /// `None` = stale (the next read refreshes it).
-    slow: Mutex<Option<SlowParams>>,
+    /// When each section is next re-read.
+    schedule: Mutex<Schedule>,
     pump: JoinHandle<()>,
     /// Last known full state: fresh reads, patched by our own events.
     /// `None` = stale (next `current` reads the device).
@@ -238,7 +254,7 @@ impl Galaxy32Adapter {
                 afx,
                 catalog,
                 afx_state,
-                slow: Mutex::new(None),
+                schedule: Mutex::new(Schedule::new(tokio::time::Instant::now())),
                 pump,
                 mirror: Mutex::new(None),
                 refresher: Mutex::new(None),
@@ -248,8 +264,9 @@ impl Galaxy32Adapter {
     }
 
     /// Start the task that keeps the mirror current: it applies every
-    /// event this adapter emits, and re-reads the device every
-    /// [`MIRROR_REFRESH`] (emitting whatever changed behind our back).
+    /// event this adapter emits, and every [`MIRROR_REFRESH`] re-reads
+    /// the sections that are due (emitting whatever changed behind our
+    /// back).
     fn start_mirror(self) -> Self {
         let weak = Arc::downgrade(&self.inner);
         let rx = self.inner.events.subscribe();
@@ -258,39 +275,97 @@ impl Galaxy32Adapter {
         self
     }
 
-    /// Full read of the device, without taking the op lock.
-    async fn read_snapshot(&self) -> Result<DeviceSnapshot, DeviceError> {
-        Ok(DeviceSnapshot {
+    /// The router's groups and this adapter's identity, with no routes
+    /// or params: what every refresh fills in.
+    fn frame(&self) -> DeviceSnapshot {
+        let group = |id: &str, name: &str, channels: u16| PortGroup {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            channels,
+        };
+        DeviceSnapshot {
             info: DeviceAdapter::info(self),
             inputs: SOURCE_TYPES
                 .iter()
-                .map(|s| PortGroup {
-                    id: s.id.to_owned(),
-                    name: s.name.to_owned(),
-                    channels: s.channels,
-                })
+                .map(|s| group(s.id, s.name, s.channels))
                 .collect(),
             outputs: OUTPUT_PAGES
                 .iter()
-                .map(|p| PortGroup {
-                    id: p.id.to_owned(),
-                    name: p.name.to_owned(),
-                    channels: p.channels,
-                })
+                .map(|p| group(p.id, p.name, p.channels))
                 .collect(),
-            routes: self.routes().await?,
-            params: self.params().await?,
-        })
+            routes: Vec::new(),
+            params: Vec::new(),
+        }
     }
 
-    /// Fresh read: replace the mirror and emit an event for everything
-    /// that differs from it.
-    async fn refresh_mirror(&self) -> Result<DeviceSnapshot, DeviceError> {
-        let snap = {
-            let _g = self.inner.op_lock.lock().await;
-            self.read_snapshot().await?
+    /// Read `sections` from the device, without taking the op lock.
+    async fn read(&self, sections: &[Section]) -> Result<Fresh, DeviceError> {
+        let mut fresh = Fresh {
+            routes: None,
+            sections: Vec::new(),
+            free: self.to_params(self.state_values()),
         };
-        let old = self.inner.mirror.lock().replace(snap.clone());
+        for &s in sections {
+            let params = match s {
+                Section::Routing => {
+                    fresh.routes = Some(self.routes().await?);
+                    continue;
+                }
+                Section::Mixer => self.to_params(self.mixer_params().await?),
+                Section::Reverb => self.to_params(self.reverb_params().await?),
+                Section::Links => self.to_params(self.link_params().await?),
+                Section::Trims => self.to_params(self.trim_params().await?),
+                Section::Sections => self.to_params(self.read_sections().await),
+                Section::Afx => {
+                    // Insert configs are re-read with their strips.
+                    self.inner.afx_state.lock().configs.clear();
+                    self.afx_params().await?
+                }
+            };
+            fresh.sections.push((s, params));
+        }
+        Ok(fresh)
+    }
+
+    /// Re-read the device (`mode` says how much) into the mirror and emit
+    /// an event for everything that differs from it.
+    async fn refresh_mirror(&self, mode: Refresh) -> Result<DeviceSnapshot, DeviceError> {
+        let (snap, old) = {
+            let _g = self.inner.op_lock.lock().await;
+            let has_mirror = self.inner.mirror.lock().is_some();
+            if mode == Refresh::IfStale
+                && let Some(snap) = self.inner.mirror.lock().clone()
+            {
+                return Ok(snap);
+            }
+            let now = tokio::time::Instant::now();
+            let sections = if has_mirror && mode == Refresh::Due {
+                self.inner.schedule.lock().due(now)
+            } else {
+                Section::ALL.to_vec()
+            };
+            let fresh = self.read(&sections).await?;
+            self.inner.schedule.lock().read(&sections, now);
+            // Merge into the mirror as it is now, not as it was before
+            // the read: events that arrived meanwhile stay applied.
+            let catalog = &self.inner.catalog;
+            let section_of =
+                |path: &str| ParamPath::parse(path, catalog).and_then(|p| Section::of(&p));
+            let full = sections.len() == Section::ALL.len();
+            let mut mirror = self.inner.mirror.lock();
+            if !full && mirror.is_none() {
+                // Dropped while we read (lost events): a part can't stand
+                // for the whole. Read everything on the next tick.
+                drop(mirror);
+                self.inner.schedule.lock().mark_all_due(now);
+                return Ok(merged(self.frame(), None, fresh, section_of));
+            }
+            let base = if full { None } else { mirror.clone() };
+            let snap = merged(self.frame(), base, fresh, section_of);
+            let old = mirror.replace(snap.clone());
+            drop(mirror);
+            (snap, old)
+        };
         if let Some(old) = old {
             for ev in diff_events(&old, &snap) {
                 self.emit(ev);
@@ -746,6 +821,10 @@ impl Galaxy32Adapter {
         // The chain moved: where each instance sits, and what a new one
         // holds, are re-read on the next refresh.
         self.inner.afx_state.lock().places.clear();
+        self.inner
+            .schedule
+            .lock()
+            .mark_due(Section::Afx, tokio::time::Instant::now());
         for (k, s) in (0..).zip(0..AFX_SLOTS) {
             let t = chain.get(s).map_or(0, |x| x.effect);
             self.emit(DeviceEvent::ParamChanged {
@@ -830,8 +909,8 @@ impl Galaxy32Adapter {
     }
 
     /// Panning law, mic emulation, surround: read-modify-write of their
-    /// section, confirmed by reading it back. The slow cache is dropped
-    /// so the next refresh has the new value.
+    /// section, confirmed by reading it back (the event puts the
+    /// confirmed value in the mirror).
     async fn write_section(
         &self,
         path: &str,
@@ -870,7 +949,6 @@ impl Galaxy32Adapter {
             }
             _ => return Err(DeviceError::UnknownParam(path.to_owned())),
         }
-        *self.inner.slow.lock() = None;
         self.changed(path, value);
         Ok(())
     }
@@ -944,29 +1022,27 @@ impl Galaxy32Adapter {
         })
     }
 
-    async fn params(&self) -> Result<Vec<Param>> {
-        let mut raw = self.mixer_params().await?;
-        raw.extend(self.state_values());
-        raw.extend(self.link_params().await?);
-        raw.extend(self.trim_params().await?);
-        raw.extend(self.slow_params().await);
-        let mut out: Vec<Param> = raw
-            .into_iter()
+    fn to_params(&self, raw: Vec<(String, ParamValue)>) -> Vec<Param> {
+        raw.into_iter()
             .filter_map(|(p, v)| self.param(p, v))
-            .collect();
-        out.extend(self.afx_params().await?);
-        Ok(out)
+            .collect()
     }
 
     async fn mixer_params(&self) -> Result<Vec<(String, ParamValue)>> {
-        let dev = &self.inner.dev;
         let mut raw = Vec::new();
         for m in 0..MIXERS {
-            let strips = dev.get_mixer(m).await?;
+            let strips = self.inner.dev.get_mixer(m).await?;
             for (ch, s) in (0..=MIXER_STRIPS).zip(&strips) {
                 raw.extend(StripField::ALL.map(|f| (strip_path(m, ch, f), strip_value(f, *s))));
             }
-            let r = dev.get_reverb(m).await?;
+        }
+        Ok(raw)
+    }
+
+    async fn reverb_params(&self) -> Result<Vec<(String, ParamValue)>> {
+        let mut raw = Vec::new();
+        for m in 0..MIXERS {
+            let r = self.inner.dev.get_reverb(m).await?;
             raw.extend(super::ops::ReverbConfig::FIELDS.map(|f| {
                 let v = r.get(f).unwrap_or_default();
                 let value = if f == "on" {
@@ -1029,31 +1105,6 @@ impl Galaxy32Adapter {
             );
         }
         Ok(raw)
-    }
-
-    /// The rarely-changing sections, read at most every
-    /// [`SLOW_REFRESH`] (a write drops the cache). The AFX configs are
-    /// re-read on the same cadence. Best-effort: see
-    /// [`Self::read_sections`].
-    async fn slow_params(&self) -> Vec<(String, ParamValue)> {
-        let now = tokio::time::Instant::now();
-        let fresh = self
-            .inner
-            .slow
-            .lock()
-            .as_ref()
-            .filter(|s| now.saturating_duration_since(s.read_at) < SLOW_REFRESH)
-            .map(|s| s.params.clone());
-        if let Some(p) = fresh {
-            return p;
-        }
-        let params = self.read_sections().await;
-        self.inner.afx_state.lock().configs.clear();
-        *self.inner.slow.lock() = Some(SlowParams {
-            read_at: now,
-            params: params.clone(),
-        });
-        params
     }
 
     /// The sections, in order, stopping at the first that fails: each
@@ -1229,12 +1280,13 @@ impl DeviceAdapter for Galaxy32Adapter {
     }
 
     async fn snapshot(&self) -> Result<DeviceSnapshot, DeviceError> {
-        self.refresh_mirror().await
+        self.refresh_mirror(Refresh::Full).await
     }
 
     /// The mirror (at most [`MIRROR_REFRESH`] behind for changes the
-    /// server never notifies — routing by other clients; everything we
-    /// write or are notified of is applied immediately).
+    /// server doesn't notify — routing by other clients, and at most a
+    /// minute for a notification that never came; everything we write or
+    /// are notified of is applied immediately).
     async fn current(&self) -> Result<DeviceSnapshot, DeviceError> {
         let cached = self.inner.mirror.lock().clone();
         match cached {
@@ -1242,8 +1294,17 @@ impl DeviceAdapter for Galaxy32Adapter {
                 snap.info = DeviceAdapter::info(self);
                 Ok(snap)
             }
-            None => self.refresh_mirror().await,
+            None => self.refresh_mirror(Refresh::IfStale).await,
         }
+    }
+
+    /// From the cyclic state the server already pushes (~10 Hz): no
+    /// request, nothing to switch on or off.
+    #[allow(clippy::unused_async_trait_impl)]
+    async fn meters(&self) -> Result<DeviceMeters, DeviceError> {
+        let online = self.inner.online.load(Ordering::SeqCst);
+        let latest = self.inner.dev.client().latest_state();
+        Ok(meters::device_meters(online, latest.as_deref()))
     }
 
     async fn apply_param(
@@ -1474,6 +1535,75 @@ fn afx_notification(call: &Call, afx: &AfxCatalog, state: &mut AfxState) -> Vec<
     }
 }
 
+/// The section to re-read for an event the mirror had no place for.
+fn unplaced_section(ev: &DeviceEvent, catalog: &Catalog) -> Option<Section> {
+    match ev {
+        DeviceEvent::ParamChanged { path, .. } => {
+            ParamPath::parse(path, catalog).and_then(|p| Section::of(&p))
+        }
+        DeviceEvent::RouteChanged(_) => Some(Section::Routing),
+        DeviceEvent::SnapshotReplaced | DeviceEvent::Online | DeviceEvent::Offline => None,
+    }
+}
+
+/// The mirror after a refresh: the router and every section `fresh`
+/// read come from it, the rest from `base` (the mirror as events have
+/// kept it); the cyclic-state params always come from `fresh`. Params
+/// are in [`Section::ALL`] order with the free ones after the reverbs,
+/// whatever was read. `Sections` is overlaid rather than replaced: its
+/// read stops at the first failure, and what it didn't get keeps its
+/// last value.
+fn merged(
+    frame: DeviceSnapshot,
+    base: Option<DeviceSnapshot>,
+    fresh: Fresh,
+    section_of: impl Fn(&str) -> Option<Section>,
+) -> DeviceSnapshot {
+    let Fresh {
+        routes,
+        sections,
+        mut free,
+    } = fresh;
+    let (base_routes, base_params) = base.map(|b| (b.routes, b.params)).unwrap_or_default();
+    let mut by_section: HashMap<Section, Vec<Param>> = HashMap::new();
+    for p in base_params {
+        if let Some(s) = section_of(&p.path) {
+            by_section.entry(s).or_default().push(p);
+        }
+    }
+    for (s, params) in sections {
+        let slot = by_section.entry(s).or_default();
+        if s == Section::Sections {
+            overlay(slot, params);
+        } else {
+            *slot = params;
+        }
+    }
+    let mut params = Vec::new();
+    for s in Section::ALL {
+        params.extend(by_section.remove(&s).unwrap_or_default());
+        if s == Section::Reverb {
+            params.append(&mut free);
+        }
+    }
+    DeviceSnapshot {
+        routes: routes.unwrap_or(base_routes),
+        params,
+        ..frame
+    }
+}
+
+/// `fresh` over `into`: same paths take the new value, new paths are
+/// added at the end.
+fn overlay(into: &mut Vec<Param>, fresh: Vec<Param>) {
+    for p in fresh {
+        match into.iter_mut().find(|q| q.path == p.path) {
+            Some(q) => *q = p,
+            None => into.push(p),
+        }
+    }
+}
+
 /// Keep the mirror current (see [`Galaxy32Adapter::start_mirror`]).
 async fn mirror_task(weak: Weak<Inner>, mut rx: broadcast::Receiver<DeviceEvent>) {
     let mut tick = tokio::time::interval(MIRROR_REFRESH);
@@ -1485,10 +1615,17 @@ async fn mirror_task(weak: Weak<Inner>, mut rx: broadcast::Receiver<DeviceEvent>
                 let mut mirror = inner.mirror.lock();
                 match ev {
                     Ok(ev) => {
-                        if let Some(snap) = mirror.as_mut()
-                            && apply_event(snap, &ev) == MirrorUpdate::Stale
-                        {
-                            *mirror = None;
+                        let Some(snap) = mirror.as_mut() else { continue };
+                        match apply_event(snap, &ev) {
+                            MirrorUpdate::Stale => *mirror = None,
+                            // A notified change the mirror can't place (a
+                            // new insert's fields): re-read its section.
+                            MirrorUpdate::Unknown => {
+                                if let Some(s) = unplaced_section(&ev, &inner.catalog) {
+                                    inner.schedule.lock().mark_due(s, tokio::time::Instant::now());
+                                }
+                            }
+                            MirrorUpdate::Applied | MirrorUpdate::Ignored => {}
                         }
                     }
                     // Missed events: the mirror can't be trusted.
@@ -1502,10 +1639,105 @@ async fn mirror_task(weak: Weak<Inner>, mut rx: broadcast::Receiver<DeviceEvent>
                 if !adapter.inner.online.load(Ordering::SeqCst) {
                     continue;
                 }
-                if let Err(e) = adapter.refresh_mirror().await {
+                if let Err(e) = adapter.refresh_mirror(Refresh::Due).await {
                     tracing::debug!(error = %e, "antelope: mirror refresh failed");
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use patchbay::device::ParamKind;
+
+    fn p(path: &str, v: i64) -> Param {
+        Param {
+            path: path.to_owned(),
+            label: String::new(),
+            kind: ParamKind::Int { min: 0, max: 100 },
+            value: ParamValue::Int(v),
+            writable: true,
+            disruptive: false,
+        }
+    }
+
+    /// Sections by the first path segment; `free/…` belongs to none.
+    fn section_of(path: &str) -> Option<Section> {
+        match path.split('/').next()? {
+            "mixer" => Some(Section::Mixer),
+            "afx" => Some(Section::Afx),
+            "sections" => Some(Section::Sections),
+            _ => None,
+        }
+    }
+
+    fn frame() -> DeviceSnapshot {
+        DeviceSnapshot {
+            info: DeviceInfo {
+                id: DeviceId::from_parts("antelope", "galaxy32", "1"),
+                vendor: String::new(),
+                model: String::new(),
+                serial: None,
+                firmware: None,
+                transport: Transport::Tcp {
+                    addr: String::new(),
+                    via: None,
+                },
+                online: true,
+            },
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            routes: Vec::new(),
+            params: Vec::new(),
+        }
+    }
+
+    fn values(s: &DeviceSnapshot) -> Vec<(&str, &ParamValue)> {
+        s.params
+            .iter()
+            .map(|p| (p.path.as_str(), &p.value))
+            .collect()
+    }
+
+    #[test]
+    fn a_partial_read_replaces_its_sections_and_keeps_the_rest() {
+        let base = DeviceSnapshot {
+            params: vec![
+                p("mixer/1", 1),
+                p("free/1", 1),
+                p("sections/a", 1),
+                p("sections/b", 1),
+                p("afx/1", 1),
+                p("afx/2", 1),
+            ],
+            ..frame()
+        };
+        let fresh = Fresh {
+            routes: None,
+            sections: vec![
+                (Section::Afx, vec![p("afx/1", 2)]),
+                (
+                    Section::Sections,
+                    vec![p("sections/b", 2), p("sections/c", 2)],
+                ),
+            ],
+            free: vec![p("free/1", 3)],
+        };
+        let got = merged(frame(), Some(base), fresh, section_of);
+        let int = ParamValue::Int;
+        assert_eq!(
+            values(&got),
+            [
+                ("mixer/1", &int(1)),
+                ("free/1", &int(3)),
+                ("sections/a", &int(1)),
+                ("sections/b", &int(2)),
+                ("sections/c", &int(2)),
+                ("afx/1", &int(2)),
+            ],
+            "mixer kept, the free value fresh, sections overlaid, the AFX list replaced"
+        );
     }
 }

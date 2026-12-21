@@ -3,6 +3,7 @@
 
 pub mod adapter;
 pub mod generic;
+pub mod meters;
 pub mod naming;
 pub mod params;
 pub mod routes;

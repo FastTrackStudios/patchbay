@@ -6,7 +6,8 @@ use std::pin::Pin;
 use tokio::sync::broadcast;
 
 use crate::device::{
-    ChannelRef, DeviceError, DeviceEvent, DeviceInfo, DeviceSnapshot, ParamValue, WriteGuard,
+    ChannelRef, DeviceError, DeviceEvent, DeviceInfo, DeviceMeters, DeviceSnapshot, ParamValue,
+    WriteGuard,
 };
 
 /// A boxed, `Send` future — the return type of [`DynDeviceAdapter`].
@@ -68,6 +69,21 @@ pub trait DeviceAdapter: Send + Sync {
 
     /// Subscribe to device events.
     fn subscribe(&self) -> broadcast::Receiver<DeviceEvent>;
+
+    /// The device's level meters, read now.
+    ///
+    /// On demand: where metering costs the device something (a
+    /// subscription, a stream), a call keeps it on for a hold the
+    /// adapter chooses and it stops by itself once nobody has called for
+    /// that long, so an idle engine meters nothing. The first call after
+    /// a quiet spell may answer with [`DeviceMeters::live`] `false` and
+    /// the readings at the floor. The default is
+    /// [`DeviceError::Unsupported`].
+    fn meters(&self) -> impl Future<Output = Result<DeviceMeters, DeviceError>> + Send {
+        std::future::ready(Err(DeviceError::Unsupported(
+            "this device has no meters patchbay can read".to_owned(),
+        )))
+    }
 }
 
 /// Object-safe mirror of [`DeviceAdapter`] for heterogeneous device
@@ -94,6 +110,8 @@ pub trait DynDeviceAdapter: Send + Sync {
     ) -> BoxFuture<'_, Result<(), DeviceError>>;
     /// See [`DeviceAdapter::subscribe`].
     fn subscribe(&self) -> broadcast::Receiver<DeviceEvent>;
+    /// See [`DeviceAdapter::meters`].
+    fn meters(&self) -> BoxFuture<'_, Result<DeviceMeters, DeviceError>>;
 }
 
 impl<T: DeviceAdapter> DynDeviceAdapter for T {
@@ -128,5 +146,9 @@ impl<T: DeviceAdapter> DynDeviceAdapter for T {
 
     fn subscribe(&self) -> broadcast::Receiver<DeviceEvent> {
         DeviceAdapter::subscribe(self)
+    }
+
+    fn meters(&self) -> BoxFuture<'_, Result<DeviceMeters, DeviceError>> {
+        Box::pin(DeviceAdapter::meters(self))
     }
 }

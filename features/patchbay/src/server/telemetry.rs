@@ -120,3 +120,9 @@ pub(crate) const CHANGE_CHANGED: &str = "patchbay.change.changed";
 pub(crate) const CHANGE_JOURNAL_ID: &str = "patchbay.change.journal_id";
 /// The request was a dry run (plan only).
 pub(crate) const CHANGE_DRY_RUN: &str = "patchbay.change.dry_run";
+
+// ── Device meters ───────────────────────────────────────────────────
+/// Meter channels one `device_meters` call answered with.
+pub(crate) const METER_CHANNELS: &str = "patchbay.meters.channels";
+/// Devices one `all_device_meters` call read.
+pub(crate) const METER_DEVICES: &str = "patchbay.meters.devices";

@@ -10,11 +10,11 @@ use crate::proto::services::patchbay_service::{
 use crate::proto::{
     AliasEntry, AppStream, ApplyReport, CanvasView, ClockDefaults, ClockInfo, ColorEntry,
     DanteDevice, DanteDeviceConfig, DanteStatus, DeviceChannel, DeviceCrosspoint, DeviceEventWire,
-    DeviceParamValue, DeviceRestoreReport, DeviceSnapshotInfo, DeviceSummary, DeviceView,
-    GraphEvent, GraphSnapshot, HostTargets, IconEntry, InputBus, LatencyRule, MeterLevel,
-    MixConfig, MixMeters, MixView, NamedRoute, ParamView, PatchbayError, PatchbayService,
-    PermissionsStatus, PresetLink, RouteEndpoint, RoutingPreset, ServiceAction, ServiceStatus,
-    VirtualSink, patchbay_service_service_descriptor, serve_patchbay_service,
+    DeviceMetersView, DeviceParamValue, DeviceRestoreReport, DeviceSnapshotInfo, DeviceSummary,
+    DeviceView, GraphEvent, GraphSnapshot, HostTargets, IconEntry, InputBus, LatencyRule,
+    MeterLevel, MixConfig, MixMeters, MixView, NamedRoute, ParamView, PatchbayError,
+    PatchbayService, PermissionsStatus, PresetLink, RouteEndpoint, RoutingPreset, ServiceAction,
+    ServiceStatus, VirtualSink, patchbay_service_service_descriptor, serve_patchbay_service,
 };
 use crate::proto::{
     ChangeOp, ChangeOutcome, ChangePlan, ChangeRequest, JournalEntry, StepStatus, UndoRequest,
@@ -1757,6 +1757,14 @@ impl PatchbayService for PatchbayBackend {
             .into_iter()
             .find(|c| c.output == output)
             .ok_or_else(|| PatchbayError::not_found("device output", &output.label()))
+    }
+
+    async fn device_meters(&self, id: String) -> Result<DeviceMetersView, PatchbayError> {
+        self.inner.devices.meters(&id).await
+    }
+
+    async fn all_device_meters(&self) -> Result<Vec<DeviceMetersView>, PatchbayError> {
+        Ok(self.inner.devices.all_meters().await)
     }
 
     async fn save_device_snapshot(

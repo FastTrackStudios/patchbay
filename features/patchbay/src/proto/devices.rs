@@ -459,6 +459,48 @@ pub struct DeviceView {
     pub params: Vec<ParamView>,
 }
 
+// ─── Meters ─────────────────────────────────────────────────────────────
+
+/// One channel's level, as a device's meter reports it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Facet)]
+pub struct DeviceMeterReading {
+    /// The meter bank, in the family's words (`in`, `bank_a`, `inputs`).
+    pub group: String,
+    /// 1-based channel within `group`.
+    pub channel: u32,
+    /// What a person calls the channel.
+    pub label: String,
+    /// Peak in dBFS; `None` below the device's floor (silence).
+    pub peak_db: Option<f64>,
+    /// The device flagged a clip, or the peak reached 0 dBFS.
+    pub clip: bool,
+    /// The peak is above the signal threshold (-60 dBFS).
+    pub signal: bool,
+}
+
+/// Every meter of one device, read now.
+///
+/// Meters are on demand: a call keeps the device's meter stream on for a
+/// few seconds, so poll while showing them (the first call after a quiet
+/// spell can come back with `live` false and the readings at the floor).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Facet)]
+pub struct DeviceMetersView {
+    /// Full device id (`antelope:galaxy32:…`).
+    pub id: String,
+    /// Config entry name.
+    pub name: String,
+    /// The readings come from a running meter stream.
+    pub live: bool,
+    /// Channels carrying signal.
+    pub signal: u32,
+    /// Channels clipping.
+    pub clipping: u32,
+    pub readings: Vec<DeviceMeterReading>,
+    /// Why there are no readings (offline, no meters); empty when there
+    /// are.
+    pub error: String,
+}
+
 // ─── Events ─────────────────────────────────────────────────────────────
 
 /// What changed on a device.
