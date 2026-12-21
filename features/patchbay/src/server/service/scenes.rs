@@ -404,7 +404,28 @@ impl PatchbayBackend {
                 .restore(&d.snapshot, &[], recall.dry_run, recall.allow_disruptive)
                 .await;
             let report = match restored {
-                Ok(report) => report,
+                Ok((report, inverse)) => {
+                    if !recall.dry_run && !inverse.is_empty() {
+                        let lines = report
+                            .items
+                            .iter()
+                            .filter(|i| i.status == crate::proto::DeviceRestoreStatus::Applied)
+                            .map(|i| {
+                                format!(
+                                    "{} {}: {} → {}",
+                                    report.device, i.path, i.current, i.target
+                                )
+                            })
+                            .collect();
+                        self.record_change(
+                            super::changes::RPC_ORIGIN,
+                            format!("scene device snapshot '{}'", d.snapshot),
+                            lines,
+                            inverse,
+                        );
+                    }
+                    report
+                }
                 Err(e) => {
                     out.error = format!("{label} (snapshot '{}'): {e}", d.snapshot);
                     return out;

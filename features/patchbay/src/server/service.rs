@@ -17,8 +17,8 @@ use crate::proto::{
     ServiceStatus, VirtualSink, patchbay_service_service_descriptor, serve_patchbay_service,
 };
 use crate::proto::{
-    ChangeOp, ChangeOutcome, ChangePlan, ChangeRequest, JournalEntry, StepStatus, UndoRequest,
-    RigScene, SceneInfo, SceneRecall, SceneReport, SceneSave,
+    ChangeOp, ChangeOutcome, ChangePlan, ChangeRequest, JournalEntry, RigScene, SceneInfo,
+    SceneRecall, SceneReport, SceneSave, StepStatus, UndoRequest,
 };
 use parking_lot::{Mutex, RwLock};
 
