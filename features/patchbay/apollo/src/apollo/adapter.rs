@@ -19,6 +19,9 @@
 //!   `SnapshotReplaced`.
 //! - **Disruptive** params (clock source, sample rate, delay
 //!   compensation) need [`WriteGuard::AllowDisruptive`].
+//! - **Meters on demand** ([`super::meters`]): each strip's peak and clip
+//!   are subscribed only while someone calls `meters`, and unsubscribed
+//!   [`METER_HOLD`] after the last call.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -28,13 +31,14 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use patchbay::device::{
-    ChannelRef, Crosspoint, DeviceAdapter, DeviceError, DeviceEvent, DeviceInfo, DeviceSnapshot,
-    Param, ParamValue, Transport, WriteGuard,
+    ChannelRef, Crosspoint, DeviceAdapter, DeviceError, DeviceEvent, DeviceInfo, DeviceMeters,
+    DeviceSnapshot, Param, ParamValue, Transport, WriteGuard,
 };
 use serde_json::Value;
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 
+use crate::apollo::meters::{self as meter, METER_HOLD, Readings};
 use crate::apollo::params::{self, ParamDef, Params, confirms};
 use crate::apollo::routes::{
     self, DAW_IN, DAW_OUT, Field, IN_PREFIX, Matrix, NONE, OUT_PREFIX, Side,
@@ -196,6 +200,17 @@ impl State {
     }
 }
 
+/// The on-demand meter subscription.
+#[derive(Default)]
+struct Metering {
+    /// Metered until then (each `meters` call moves it); `None`: nobody
+    /// has asked.
+    until: Option<tokio::time::Instant>,
+    /// The engine has the subscriptions.
+    live: bool,
+    readings: Readings,
+}
+
 struct Core {
     client: Client,
     opts: ApolloOptions,
@@ -206,6 +221,9 @@ struct Core {
     rescan: Notify,
     /// One write (and its read-back) at a time.
     writing: tokio::sync::Mutex<()>,
+    metering: Mutex<Metering>,
+    /// Wakes the meter task when `meters` is called.
+    meter_wake: Notify,
 }
 
 fn invalid(target: &str, reason: impl Into<String>) -> DeviceError {
@@ -443,6 +461,19 @@ impl Core {
     }
 
     fn on_push(&self, path: &str, data: &Value, seq: u64) {
+        if path.contains("/meters/")
+            && let Some((strip, index, prop)) = meter::parse_push(path, self.opts.device_index)
+        {
+            if !self
+                .metering
+                .lock()
+                .readings
+                .apply(strip, index, prop, data)
+            {
+                tracing::trace!(path, %data, "apollo: undecodable meter push");
+            }
+            return;
+        }
         if RESHAPE_ROOT.contains(&path) {
             if data.as_bool() == Some(true) {
                 self.rescan.notify_one();
@@ -732,6 +763,71 @@ impl Core {
     }
 }
 
+impl Core {
+    /// The meters now, and keep them subscribed for [`METER_HOLD`] more.
+    fn meters(&self) -> DeviceMeters {
+        let live = {
+            let mut m = self.metering.lock();
+            let now = tokio::time::Instant::now();
+            m.until = Some(now.checked_add(METER_HOLD).unwrap_or(now));
+            m.live
+        };
+        self.meter_wake.notify_one();
+        let st = self.state.lock();
+        let strips = meter::metered(&st.defs, self.opts.device_index);
+        let readings = self.metering.lock().readings.readings(&strips, &st.values);
+        drop(st);
+        DeviceMeters { live, readings }
+    }
+
+    /// Whether someone asked for meters within the hold.
+    fn metering_wanted(&self) -> Option<tokio::time::Instant> {
+        self.metering
+            .lock()
+            .until
+            .filter(|u| tokio::time::Instant::now() < *u)
+    }
+}
+
+/// Holds the meter subscriptions while `meters` is being called:
+/// subscribes every strip's peak and clip, waits until a hold passes with
+/// no call, unsubscribes.
+async fn meterer(core: Arc<Core>) {
+    loop {
+        core.meter_wake.notified().await;
+        if core.metering_wanted().is_none() {
+            continue;
+        }
+        let unit = core.opts.device_index;
+        let paths: Vec<String> = meter::metered(&core.state.lock().defs, unit)
+            .iter()
+            .flat_map(|m| meter::paths(unit, m))
+            .collect();
+        for p in &paths {
+            if let Err(e) = core.client.subscribe(p).await {
+                tracing::warn!(error = %e, "apollo: meter subscribe failed");
+                break;
+            }
+        }
+        core.metering.lock().live = true;
+        while let Some(until) = core.metering_wanted() {
+            tokio::select! {
+                () = tokio::time::sleep_until(until) => {}
+                () = core.meter_wake.notified() => {}
+            }
+        }
+        for p in &paths {
+            if let Err(e) = core.client.unsubscribe(p).await {
+                tracing::debug!(error = %e, "apollo: meter unsubscribe failed");
+                break;
+            }
+        }
+        let mut m = core.metering.lock();
+        m.live = false;
+        m.readings = Readings::default();
+    }
+}
+
 /// Client events → device events.
 async fn pump(core: Arc<Core>, mut rx: broadcast::Receiver<ClientEvent>) {
     loop {
@@ -838,10 +934,13 @@ impl ApolloAdapter {
             online: AtomicBool::new(unit.online),
             rescan: Notify::new(),
             writing: tokio::sync::Mutex::new(()),
+            metering: Mutex::new(Metering::default()),
+            meter_wake: Notify::new(),
         });
         let tasks = vec![
             tokio::spawn(pump(Arc::clone(&core), rx)),
             tokio::spawn(rescanner(Arc::clone(&core))),
+            tokio::spawn(meterer(Arc::clone(&core))),
         ];
         core.subscribe_all().await?;
         Ok(Self {
@@ -942,5 +1041,17 @@ impl DeviceAdapter for ApolloAdapter {
 
     fn subscribe(&self) -> broadcast::Receiver<DeviceEvent> {
         self.inner.core.events.subscribe()
+    }
+
+    /// Each strip's peak and clip. The first call subscribes them (the
+    /// engine then sends each as it moves) and answers `live: false`;
+    /// they are unsubscribed [`METER_HOLD`] after the last call.
+    #[allow(clippy::unused_async_trait_impl)]
+    async fn meters(&self) -> Result<DeviceMeters, DeviceError> {
+        let core = &self.inner.core;
+        if core.client.is_closed() {
+            return Err(DeviceError::Offline);
+        }
+        Ok(core.meters())
     }
 }

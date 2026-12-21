@@ -12,6 +12,19 @@
 .disruptive-toggle { display: inline-flex; align-items: center; gap: var(--s3); white-space: nowrap; cursor: pointer; }
 .dante-error { color: var(--danger-text); font-size: var(--fs-2); }
 
+/* ── meter dots (ui/devices/meters.rs) ───────────────────────────── */
+.meter-dots {
+  display: flex; flex-wrap: wrap; gap: var(--s3) var(--s6);
+  padding: var(--s4) var(--gutter) 0;
+}
+.meter-group { display: flex; align-items: center; gap: 3px; }
+.meter-group-name { color: var(--muted); font-size: var(--fs-1); margin-right: var(--s2); }
+.meter-dot {
+  width: 7px; height: 7px; border-radius: 50%; background: var(--muted-3);
+}
+.meter-dot.sig { background: var(--ok); }
+.meter-dot.clip { background: var(--danger); }
+
 .console {
   display: flex; flex-direction: column; gap: var(--s6);
   padding: var(--s6) var(--gutter);
