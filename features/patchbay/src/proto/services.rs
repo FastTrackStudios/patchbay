@@ -95,6 +95,7 @@ pub mod patchbay_service {
         ClockReport, DantePruneFilter, DantePrunePlan, DanteRemoveReport, RecoveryConfig,
         RecoveryStatus,
     };
+    use crate::proto::scenes::{RigScene, SceneInfo, SceneRecall, SceneReport, SceneSave};
     use crate::proto::types::{
         AliasEntry, AppStream, ApplyReport, CanvasView, ClockDefaults, ClockInfo, ColorEntry,
         DanteDevice, DanteDeviceConfig, DanteStatus, EngineInfo, GraphEvent, GraphSnapshot,
@@ -698,6 +699,36 @@ pub mod patchbay_service {
         /// first. Refused (`applied: false`, the blocked steps saying
         /// why) when an inverse no longer applies, e.g. a node vanished.
         async fn undo(&self, request: UndoRequest) -> Result<ChangeOutcome, PatchbayError>;
+        // ── Rig scenes ───────────────────────────────────────────────
+
+        /// Saved rig scenes (clock, device snapshots, buses, routes,
+        /// links under one name).
+        async fn list_scenes(&self) -> Result<Vec<SceneInfo>, PatchbayError>;
+
+        /// One saved scene, in full.
+        async fn scene(&self, name: String) -> Result<RigScene, PatchbayError>;
+
+        /// Capture the rig into a named scene (upsert): the live clock,
+        /// a fresh snapshot of each `capture` device (`<scene>@<device>`)
+        /// plus the referenced `snapshots`, the input buses, the named
+        /// routes, and the live links (or `preset` by reference).
+        async fn save_scene(&self, save: SceneSave) -> Result<SceneInfo, PatchbayError>;
+
+        /// Recall a scene section by section, in order: clock, devices,
+        /// buses, routes, links. Each writes only what differs from live;
+        /// recall stops at the first section that fails and the report
+        /// lists what was already applied. `dry_run` = the diff only.
+        /// Disruptive device params and link removal need
+        /// `allow_disruptive`; without it they are listed as skipped.
+        async fn recall_scene(
+            &self,
+            name: String,
+            recall: SceneRecall,
+        ) -> Result<SceneReport, PatchbayError>;
+
+        /// Delete a scene and the device snapshots it captured itself
+        /// (unless another scene references them).
+        async fn delete_scene(&self, name: String) -> Result<(), PatchbayError>;
 
         // ── Derived port names ───────────────────────────────────────
 

@@ -73,6 +73,17 @@ pub(crate) const PRESET_EXISTING: &str = "patchbay.preset.existing";
 pub(crate) const PRESET_MISSING: &str = "patchbay.preset.missing";
 pub(crate) const PRESET_DESTROYED: &str = "patchbay.preset.destroyed";
 
+// ── Rig scenes ──────────────────────────────────────────────────────
+pub(crate) const SCENE_NAME: &str = "patchbay.scene.name";
+pub(crate) const SCENE_DRY_RUN: &str = "patchbay.scene.dry_run";
+/// Sections recalled (or planned), comma-separated in recall order.
+pub(crate) const SCENE_SECTIONS: &str = "patchbay.scene.sections";
+/// The section recall stopped at; absent when none failed.
+pub(crate) const SCENE_FAILED_SECTION: &str = "patchbay.scene.failed_section";
+pub(crate) const SCENE_PLANNED: &str = "patchbay.scene.planned";
+pub(crate) const SCENE_APPLIED: &str = "patchbay.scene.applied";
+pub(crate) const SCENE_SKIPPED_DISRUPTIVE: &str = "patchbay.scene.skipped_disruptive";
+
 // ── Virtual sinks ───────────────────────────────────────────────────
 pub(crate) const SINKS_CONFIGURED: &str = "patchbay.sinks.configured";
 /// Sinks that were missing from the live graph and got created.

@@ -18,6 +18,7 @@ use crate::proto::{
 };
 use crate::proto::{
     ChangeOp, ChangeOutcome, ChangePlan, ChangeRequest, JournalEntry, StepStatus, UndoRequest,
+    RigScene, SceneInfo, SceneRecall, SceneReport, SceneSave,
 };
 use parking_lot::{Mutex, RwLock};
 
@@ -33,6 +34,8 @@ use crate::server::presets::PresetStore;
 use crate::server::settle::{Burst, Settle};
 use crate::server::store::GraphStore;
 use crate::server::telemetry as tel;
+
+mod scenes;
 
 /// How often the `pw-dump` poller samples live node state.
 const STATE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
@@ -1905,6 +1908,30 @@ impl PatchbayService for PatchbayBackend {
 
     async fn undo(&self, request: UndoRequest) -> Result<ChangeOutcome, PatchbayError> {
         self.undo_entries(request).await
+    }
+
+    async fn list_scenes(&self) -> Result<Vec<SceneInfo>, PatchbayError> {
+        Ok(self.scene_infos())
+    }
+
+    async fn scene(&self, name: String) -> Result<RigScene, PatchbayError> {
+        self.scene_by_name(&name)
+    }
+
+    async fn save_scene(&self, save: SceneSave) -> Result<SceneInfo, PatchbayError> {
+        self.scene_save(save).await
+    }
+
+    async fn recall_scene(
+        &self,
+        name: String,
+        recall: SceneRecall,
+    ) -> Result<SceneReport, PatchbayError> {
+        self.scene_recall(&name, &recall).await
+    }
+
+    async fn delete_scene(&self, name: String) -> Result<(), PatchbayError> {
+        self.scene_delete(name).await
     }
 
     async fn port_names(
