@@ -14,8 +14,10 @@ mod boot;
 mod capture;
 pub mod chanmap;
 pub mod clock;
+mod clock_view;
 pub mod dante;
 mod dante_net;
+mod dante_prune;
 pub(crate) mod devices;
 mod engine;
 mod enrich;
@@ -31,6 +33,7 @@ pub mod permissions;
 /// Pure decision logic — graph + config in, engine commands out.
 mod plan;
 mod presets;
+mod recovery;
 mod service;
 mod settle;
 mod store;

@@ -148,6 +148,21 @@ pub trait DanteControl: Send + Sync {
         endpoint: &'a Endpoint,
         rx_channel: u16,
     ) -> BoxFuture<'a, Result<(), DanteError>>;
+    /// Clear the subscriptions of every channel in `rx_channels` (1-based)
+    /// in ONE request. **Writes to the network.** The default sends one
+    /// [`Self::unsubscribe`] per channel; the real network batches them.
+    fn unsubscribe_many<'a>(
+        &'a self,
+        endpoint: &'a Endpoint,
+        rx_channels: &'a [u16],
+    ) -> BoxFuture<'a, Result<(), DanteError>> {
+        Box::pin(async move {
+            for channel in rx_channels {
+                self.unsubscribe(endpoint, *channel).await?;
+            }
+            Ok(())
+        })
+    }
     /// Rename the device. **Writes to the network.**
     fn set_device_name<'a>(
         &'a self,
@@ -317,6 +332,21 @@ impl DanteControl for InfernoControl {
                 .remove_subscription(u32::from(rx_channel))
                 .await
                 .map_err(arc("remove_subscription"))
+        })
+    }
+
+    fn unsubscribe_many<'a>(
+        &'a self,
+        endpoint: &'a Endpoint,
+        rx_channels: &'a [u16],
+    ) -> BoxFuture<'a, Result<(), DanteError>> {
+        Box::pin(async move {
+            lan_off("remove_subscriptions")?;
+            let channels: Vec<u32> = rx_channels.iter().copied().map(u32::from).collect();
+            self.client(endpoint)
+                .remove_subscriptions_bulk(&channels)
+                .await
+                .map_err(arc("remove_subscriptions"))
         })
     }
 
