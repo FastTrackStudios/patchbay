@@ -44,8 +44,8 @@ mod units;
 pub use crate::proto;
 pub use batch::parse_batch;
 pub use boot::{
-    DEFAULT_ADDR, Engine, EngineError, EngineMode, EngineOptions, IfTaken, MakePermissions, dial,
-    listen_addr, runtime, spawn,
+    DEFAULT_ADDR, Engine, EngineError, EngineMode, EngineOptions, IfTaken, MakePermissions,
+    RUNTIME_STACK, dial, listen_addr, runtime, spawn,
 };
 pub use service::PatchbayBackend;
 

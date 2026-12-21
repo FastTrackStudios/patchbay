@@ -756,9 +756,19 @@ fn print_dante_health(
 // One arm per subcommand: a flat dispatch table is the clearest shape
 // for a CLI, and splitting it into 30 one-call helpers would only move
 // the length around.
+/// Worker stack size for the CLI's runtime (and so `patchbay serve`'s
+/// engine): the RPC dispatch futures outgrow tokio's 2 MiB default in
+/// debug builds. Same as [`patchbay::server::RUNTIME_STACK`].
+fn main() -> eyre::Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(patchbay::server::RUNTIME_STACK)
+        .build()?
+        .block_on(run())
+}
+
 #[allow(clippy::too_many_lines)]
-#[tokio::main]
-async fn main() -> eyre::Result<()> {
+async fn run() -> eyre::Result<()> {
     let cli = Cli::parse();
     patchbay_antelope::register();
     patchbay_apollo::register();

@@ -326,12 +326,19 @@ where
 ///
 /// # Errors
 /// It could not be built (once; later calls get the same error).
+/// Worker stack size for the engine runtimes. The RPC dispatch future
+/// is as large as its largest method's future, and with the journal,
+/// scenes and clock methods together it overflows tokio's 2 MiB default
+/// in debug builds (the extension test's `PATCHBAY_NOW` call did).
+pub const RUNTIME_STACK: usize = 8 << 20;
+
 pub fn runtime() -> Result<&'static tokio::runtime::Runtime, EngineError> {
     static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .thread_name("patchbay-rt")
+                .thread_stack_size(RUNTIME_STACK)
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())
