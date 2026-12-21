@@ -3,7 +3,10 @@
 
 use serde::Serialize;
 
-use crate::proto::{ClockInfo, DanteDevice, DanteStatus, PatchbayServiceClient, ServiceStatus};
+use crate::proto::{
+    ClockInfo, ClockReport, DanteDevice, DanteStatus, PatchbayServiceClient, RecoveryStatus,
+    RigFinding, ServiceStatus,
+};
 
 /// `patchbay status`: the graph's size, the clock and whether the Dante
 /// stack runs.
@@ -11,13 +14,57 @@ use crate::proto::{ClockInfo, DanteDevice, DanteStatus, PatchbayServiceClient, S
 /// # Errors
 /// The graph, clock or Dante status call failed.
 pub async fn status(c: &PatchbayServiceClient) -> Result<serde_json::Value, String> {
-    let (graph, clock, dante, pipewire) =
-        futures_util::join!(c.graph(), c.clock(), c.dante_status(), pipewire(c));
+    let (graph, clock, dante, pipewire, rig) = futures_util::join!(
+        c.graph(),
+        c.clock(),
+        c.dante_status(),
+        pipewire(c),
+        c.clock_report()
+    );
     let (graph, clock, dante) = (text(graph)?, text(clock)?, text(dante)?);
     Ok(serde_json::json!({
         "nodes": graph.nodes.len(), "ports": graph.ports.len(), "links": graph.links.len(),
         "clock": clock, "dante_active": dante.active, "pipewire": pipewire,
+        "rig_clock": rig.ok().map(|r| clock_summary(&r)),
     }))
+}
+
+/// The clock report in brief, for `status`: the master, each device's
+/// source/lock/rate, and the warning codes.
+#[derive(Debug, Clone, Serialize)]
+pub struct ClockSummary {
+    pub master: Option<String>,
+    pub devices: Vec<String>,
+    pub findings: Vec<String>,
+}
+
+/// One line per device (`galaxy32: INTERNAL 48000 Hz`), and the codes.
+#[must_use]
+pub fn clock_summary(r: &ClockReport) -> ClockSummary {
+    ClockSummary {
+        master: r.master.clone(),
+        devices: r
+            .devices
+            .iter()
+            .filter(|d| d.state == "online")
+            .map(|d| {
+                let lock = match d.locked {
+                    Some(true) => " locked",
+                    Some(false) => " UNLOCKED",
+                    None => "",
+                };
+                format!(
+                    "{}: {}{} {}",
+                    d.device,
+                    d.sync_source.as_deref().unwrap_or("-"),
+                    lock,
+                    d.sample_rate
+                        .map_or_else(|| "? Hz".to_owned(), |r| format!("{r} Hz"))
+                )
+            })
+            .collect(),
+        findings: r.findings.iter().map(|f| f.code.clone()).collect(),
+    }
 }
 
 /// The engine's `PipeWire` connection (`on`, `off`, `unsupported`), or
@@ -60,6 +107,10 @@ pub struct HealthReport {
     pub services: Vec<ServiceStatus>,
     pub dante_devices: Vec<DanteDevice>,
     pub dante_scan_error: Option<String>,
+    /// The rig's clock picture; `None` from an engine without it.
+    pub rig_clock: Option<ClockReport>,
+    /// The recovery supervisor; `None` from an engine without it.
+    pub recovery: Option<RecoveryStatus>,
     pub issues: Vec<HealthIssue>,
 }
 
@@ -77,6 +128,17 @@ fn issue(
         target: target.into(),
         detail: detail.into(),
         remediation: remediation.map(str::to_owned),
+    }
+}
+
+/// A clock or recovery finding as a health issue.
+fn rig_issue(f: &RigFinding) -> HealthIssue {
+    HealthIssue {
+        severity: f.severity.as_str().to_owned(),
+        code: f.code.clone(),
+        target: f.target.clone(),
+        detail: f.detail.clone(),
+        remediation: f.remediation.clone(),
     }
 }
 
@@ -169,14 +231,18 @@ pub fn add_dante_issues(
 /// # Errors
 /// The graph, clock, Dante status or services call failed.
 pub async fn collect_health(c: &PatchbayServiceClient) -> Result<HealthReport, String> {
-    let (graph, clock, dante, services, network, pipewire) = futures_util::join!(
+    let (graph, clock, dante, services, network, pipewire, rig_clock, recovery) = futures_util::join!(
         c.graph(),
         c.clock(),
         c.dante_status(),
         c.services(),
         c.dante_network(),
         pipewire(c),
+        c.clock_report(),
+        c.recovery_status(),
     );
+    // Optional: an engine from before these RPCs answers without them.
+    let (rig_clock, recovery) = (rig_clock.ok(), recovery.ok());
     let graph = text(graph)?;
     let clock = text(clock)?;
     let dante = text(dante)?;
@@ -237,6 +303,11 @@ pub async fn collect_health(c: &PatchbayServiceClient) -> Result<HealthReport, S
         dante_scan_error.as_deref(),
         &mut issues,
     );
+    let rig_findings = rig_clock
+        .iter()
+        .flat_map(|r| &r.findings)
+        .chain(recovery.iter().flat_map(|r| &r.findings));
+    issues.extend(rig_findings.map(rig_issue));
 
     let report = HealthReport {
         ok: !issues.iter().any(|finding| finding.severity == "error"),
@@ -252,6 +323,8 @@ pub async fn collect_health(c: &PatchbayServiceClient) -> Result<HealthReport, S
         services,
         dante_devices,
         dante_scan_error,
+        rig_clock,
+        recovery,
         issues,
     };
     Ok(report)

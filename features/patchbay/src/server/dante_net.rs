@@ -120,4 +120,17 @@ impl DanteEndpoints {
             .await
             .map_err(|e| internal(&e))
     }
+
+    /// Clear `channels` on `rx_device` in batched ARC requests, then read
+    /// it back. **Writes to the Dante network.** The device must be one the
+    /// last scan found.
+    pub async fn remove_subscriptions(
+        &self,
+        rx_device: &str,
+        channels: &[u32],
+    ) -> Result<crate::proto::DanteRemoveReport, PatchbayError> {
+        let channels = crate::server::dante_prune::arc_channels(channels)?;
+        let ep = self.endpoint(rx_device)?;
+        crate::server::dante_prune::remove(&self.control, &ep, &channels).await
+    }
 }

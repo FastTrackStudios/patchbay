@@ -11,6 +11,7 @@ mod cli_bus;
 mod cli_device;
 mod cli_mix;
 mod cli_names;
+mod cli_rig;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -140,6 +141,17 @@ enum Cmd {
     },
     /// Show or force the graph quantum (`auto` clears the force).
     Quantum { frames: Option<String> },
+    /// The rig's clock and latency: the master, every device's sync
+    /// source / lock / rate, ALSA buffering per hardware node, the graph
+    /// clock, and clock warnings. Read-only.
+    Clock,
+    /// The recovery supervisor: restarts the user unit behind a device
+    /// family that went offline (Manager Server, UA mixer daemon), with
+    /// backoff. `status` (default), `enable`, `disable [--family <f>]`.
+    Recovery {
+        #[command(subcommand)]
+        cmd: Option<cli_rig::RecoveryCmd>,
+    },
     /// Managed systemd units (status, or `restart|start|stop <unit>`).
     #[command(alias = "service")]
     Services {
@@ -348,6 +360,12 @@ enum DanteCmd {
     Config,
     /// Re-apply saved subscriptions to the live network (non-destructive).
     Apply,
+    /// Receive-subscription cleanup: `prune` (stale ones; a dry run unless
+    /// `--yes`) and `remove <rx_device> <rx_channel…>`.
+    Subscriptions {
+        #[command(subcommand)]
+        cmd: cli_rig::SubscriptionsCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -426,6 +444,7 @@ async fn stream_client(_url: String) -> eyre::Result<PatchbayServiceStreamClient
 /// `patchbay serve`: the engine without a window.
 async fn serve(bind: String) -> eyre::Result<()> {
     let backend = patchbay::server::PatchbayBackend::new();
+    backend.start_recovery();
     eprintln!("patchbay engine serving ws://{bind}/vox (ctrl-c to stop)");
     // Ungated as before: no PermissionsGate on this engine yet (FastTrackStudios/studio#362).
     architect::host::EngineHost::ungated(backend.router(), bind)
@@ -528,6 +547,27 @@ fn print_health(report: &patchbay::report::HealthReport, json: bool) -> eyre::Re
         "clock: {} Hz, quantum {} (force {})",
         report.clock.rate, report.clock.quantum, report.clock.force_quantum
     );
+    if let Some(rig) = &report.rig_clock {
+        println!(
+            "master clock: {}",
+            rig.master.as_deref().unwrap_or("(none named)")
+        );
+    }
+    if let Some(recovery) = &report.recovery {
+        println!(
+            "recovery: {}{}",
+            if recovery.config.disabled {
+                "disabled"
+            } else {
+                "enabled"
+            },
+            if recovery.running {
+                ""
+            } else {
+                " (not running in this engine)"
+            }
+        );
+    }
     println!(
         "dante: stack {} / {} device(s) / {} subscription(s)",
         if report.dante.active {
@@ -676,6 +716,22 @@ async fn main() -> eyre::Result<()> {
                     .await
                     .map_or_else(|_| "unknown".to_owned(), |i| i.pipewire);
                 println!("pipewire: {pipewire}");
+                if let Ok(rig) = c.clock_report().await {
+                    let summary = patchbay::report::clock_summary(&rig);
+                    println!(
+                        "master clock: {}",
+                        summary.master.as_deref().unwrap_or("(none named)")
+                    );
+                    for device in &summary.devices {
+                        println!("  {device}");
+                    }
+                    if !summary.findings.is_empty() {
+                        println!(
+                            "clock warnings: {} (see `patchbay clock`)",
+                            summary.findings.join(", ")
+                        );
+                    }
+                }
             }
         }
         Cmd::Graph => {
@@ -1148,7 +1204,12 @@ async fn main() -> eyre::Result<()> {
             }
             (Some(_), None) => eyre::bail!("usage: services <start|stop|restart> <unit>"),
         },
+        Cmd::Clock => Box::pin(cli_rig::clock(&c, cli.json)).await?,
+        Cmd::Recovery { cmd } => Box::pin(cli_rig::recovery(&c, cmd, cli.json)).await?,
         Cmd::Dante { cmd } => match cmd {
+            DanteCmd::Subscriptions { cmd } => {
+                Box::pin(cli_rig::subscriptions(&c, cmd, cli.json)).await?;
+            }
             DanteCmd::List => {
                 let devices = ok_or_msg(c.dante_network().await)?;
                 if cli.json {

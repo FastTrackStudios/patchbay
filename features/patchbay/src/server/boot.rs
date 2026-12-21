@@ -529,6 +529,8 @@ async fn run_here(
         opts.addr = bound.to_string();
     }
     let backend = PatchbayBackend::new();
+    // This is the engine that serves the rig, so it supervises it.
+    backend.start_recovery();
     if let Some(make) = opts.permissions {
         backend.set_permission_provider(make(tokio::runtime::Handle::current()));
     }

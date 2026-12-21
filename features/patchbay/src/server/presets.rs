@@ -76,6 +76,10 @@ struct FileFormat {
     #[serde(default)]
     #[facet(default)]
     channel_names: Vec<crate::proto::ChannelNameEntry>,
+    /// The recovery supervisor's policy (absent = on, default policy).
+    #[serde(default)]
+    #[facet(default)]
+    recovery: crate::proto::RecoveryConfig,
 }
 
 /// Listening address for the RPC + browser remote.
@@ -483,6 +487,18 @@ impl PresetStore {
         self.persist(&data);
     }
 
+    /// The recovery supervisor's policy.
+    pub fn recovery(&self) -> crate::proto::RecoveryConfig {
+        self.data.lock().recovery.clone()
+    }
+
+    /// Replace the recovery policy.
+    pub fn set_recovery(&self, config: crate::proto::RecoveryConfig) {
+        let mut data = self.data.lock();
+        data.recovery = config;
+        self.persist(&data);
+    }
+
     pub fn mixes(&self) -> Vec<MixConfig> {
         self.data.lock().mixes.clone()
     }
@@ -805,6 +821,13 @@ mod styx_roundtrip {
         let original = FileFormat {
             network: NetworkConfig::default(),
             channel_names: Vec::new(),
+            recovery: crate::proto::RecoveryConfig {
+                disabled: false,
+                opt_out: vec!["yamaha-tf".into()],
+                max_attempts: 3,
+                window_secs: 600,
+                backoff_secs: 0,
+            },
             presets: vec![RoutingPreset {
                 name: "FOH".into(),
                 description: "front of house".into(),

@@ -18,6 +18,8 @@ use crate::proto::{
 };
 use parking_lot::{Mutex, RwLock};
 
+mod rig;
+
 use crate::server::devices::naming::PortNaming;
 use crate::server::engine::{self, Command, EngineHandle};
 use crate::server::meters::Taps;
@@ -66,6 +68,11 @@ struct Inner {
     /// Registered by the hosting app (`Patchbay.app`); see
     /// [`crate::server::permissions`].
     permissions: std::sync::OnceLock<Arc<dyn crate::server::permissions::PermissionProvider>>,
+    /// The recovery supervisor's book ([`rig`]); its loop runs only where
+    /// [`PatchbayBackend::start_recovery`] is called.
+    recovery: Mutex<crate::server::recovery::Book>,
+    /// Lock samples per device, for `clock_report`'s "unstable lock".
+    locks: Mutex<crate::server::clock_view::LockHistory>,
 }
 
 impl Default for PatchbayBackend {
@@ -179,6 +186,8 @@ impl PatchbayBackend {
                 icons: crate::server::icons::IconCache::default(),
                 meters: Mutex::new(Taps::default()),
                 permissions: std::sync::OnceLock::new(),
+                recovery: Mutex::new(crate::server::recovery::Book::default()),
+                locks: Mutex::new(crate::server::clock_view::LockHistory::default()),
             }),
         }
     }
@@ -1480,6 +1489,39 @@ impl PatchbayService for PatchbayBackend {
         let mut status = provider.status();
         status.requesting = true;
         Ok(status)
+    }
+
+    async fn clock_report(&self) -> Result<crate::proto::ClockReport, PatchbayError> {
+        self.rig_clock_report().await
+    }
+
+    async fn dante_prune_plan(
+        &self,
+        filter: crate::proto::DantePruneFilter,
+    ) -> Result<crate::proto::DantePrunePlan, PatchbayError> {
+        self.rig_dante_prune_plan(filter).await
+    }
+
+    async fn dante_remove_subscriptions(
+        &self,
+        rx_device: String,
+        rx_channels: Vec<u32>,
+    ) -> Result<crate::proto::DanteRemoveReport, PatchbayError> {
+        self.inner
+            .dante
+            .remove_subscriptions(&rx_device, &rx_channels)
+            .await
+    }
+
+    async fn recovery_status(&self) -> Result<crate::proto::RecoveryStatus, PatchbayError> {
+        Ok(self.rig_recovery_status())
+    }
+
+    async fn set_recovery(
+        &self,
+        config: crate::proto::RecoveryConfig,
+    ) -> Result<crate::proto::RecoveryStatus, PatchbayError> {
+        self.rig_set_recovery(config).await
     }
 
     async fn list_mixes(&self) -> Result<Vec<MixView>, PatchbayError> {

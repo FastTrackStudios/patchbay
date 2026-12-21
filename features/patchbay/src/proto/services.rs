@@ -88,6 +88,10 @@ pub mod patchbay_service {
         VirtualDeviceView, VirtualDevicesStatus,
     };
     use crate::proto::naming::{ChannelNameEntry, DevicePortNames};
+    use crate::proto::rig::{
+        ClockReport, DantePruneFilter, DantePrunePlan, DanteRemoveReport, RecoveryConfig,
+        RecoveryStatus,
+    };
     use crate::proto::types::{
         AliasEntry, AppStream, ApplyReport, CanvasView, ClockDefaults, ClockInfo, ColorEntry,
         DanteDevice, DanteDeviceConfig, DanteStatus, EngineInfo, GraphEvent, GraphSnapshot,
@@ -725,6 +729,43 @@ pub mod patchbay_service {
         /// anything denied. Returns at once (the flow runs in the app);
         /// poll `permissions` for the outcome.
         async fn request_permissions(&self) -> Result<PermissionsStatus, PatchbayError>;
+
+        // ── Rig: clock, Dante cleanup, recovery ──────────────────────
+
+        /// The whole rig's clock and latency: the master, every device's
+        /// sync source / lock / rate as its family reports it, the ALSA
+        /// buffering of each hardware node, the graph clock, and the
+        /// warnings (rate mismatch, lost or unstable lock, forced
+        /// quantum, several free-running clocks). Reads only.
+        async fn clock_report(&self) -> Result<ClockReport, PatchbayError>;
+
+        /// Which receive subscriptions a prune would remove: scans the
+        /// network (mDNS + ARC, seconds) and selects per `filter`.
+        /// Reads only.
+        async fn dante_prune_plan(
+            &self,
+            filter: DantePruneFilter,
+        ) -> Result<DantePrunePlan, PatchbayError>;
+
+        /// Clear the subscriptions of `rx_channels` on `rx_device` in
+        /// batched ARC requests, then read the device back. **Writes to
+        /// the Dante hardware.** `rx_device` must be one the last scan
+        /// (`dante_network` / `dante_prune_plan`) found.
+        async fn dante_remove_subscriptions(
+            &self,
+            rx_device: String,
+            rx_channels: Vec<u32>,
+        ) -> Result<DanteRemoveReport, PatchbayError>;
+
+        /// The recovery supervisor: its policy, each family's state, the
+        /// log of what it did, and the findings `health` shows.
+        async fn recovery_status(&self) -> Result<RecoveryStatus, PatchbayError>;
+
+        /// Replace (and save) the recovery policy.
+        async fn set_recovery(
+            &self,
+            config: RecoveryConfig,
+        ) -> Result<RecoveryStatus, PatchbayError>;
     }
 }
 
