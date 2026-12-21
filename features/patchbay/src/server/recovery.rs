@@ -52,6 +52,12 @@ pub struct Target {
     pub after_restart: Option<&'static str>,
     /// What a person can do when there is nothing to restart.
     pub report_hint: Option<&'static str>,
+    /// The local port the unit serves its devices on, when one unit is
+    /// one of several of a family (open-apollo runs a daemon per Apollo
+    /// at 4710, 4810, …). Only a device whose transport names this port
+    /// is the unit's: an offline Twin must never restart the x16D's
+    /// daemon. A device with no transport yet (never found) is no one's.
+    pub port: Option<u16>,
 }
 
 /// The families this machine's units can bring back.
@@ -66,6 +72,7 @@ pub const TARGETS: &[Target] = &[
             "the Antelope panel does not reconnect to a restarted Manager Server: close and reopen it",
         ),
         report_hint: None,
+        port: None,
     },
     Target {
         family: "apollo",
@@ -75,6 +82,19 @@ pub const TARGETS: &[Target] = &[
         root_fix: Some("sudo modprobe -r ua_apollo && sudo modprobe ua_apollo"),
         after_restart: None,
         report_hint: None,
+        port: Some(4710),
+    },
+    Target {
+        family: "apollo-1",
+        kinds: &["uaudio-apollo"],
+        unit: Some("ua-mixer-daemon@1.service"),
+        device_node: Some("/dev/ua_apollo1"),
+        root_fix: Some(
+            "check the Apollo's power and Thunderbolt link (boltctl list), then sudo modprobe -r ua_apollo && sudo modprobe ua_apollo",
+        ),
+        after_restart: None,
+        report_hint: None,
+        port: Some(4810),
     },
     Target {
         family: "yamaha-tf",
@@ -84,6 +104,7 @@ pub const TARGETS: &[Target] = &[
         root_fix: None,
         after_restart: None,
         report_hint: Some("check the TF's power and its network link (RCP, tcp 49280)"),
+        port: None,
     },
 ];
 
@@ -173,7 +194,16 @@ fn devices_of<'a>(target: &Target, devices: &'a [DeviceSummary]) -> Vec<&'a Devi
         .iter()
         .filter(|d| target.kinds.contains(&d.kind.as_str()))
         .filter(|d| target.unit.is_none() || !via_other_host(&d.transport))
+        .filter(|d| target.port.is_none_or(|port| on_port(&d.transport, port)))
         .collect()
+}
+
+/// The transport names `port` (`tcp 127.0.0.1:4810 via …`).
+fn on_port(transport: &str, port: u16) -> bool {
+    transport
+        .split_whitespace()
+        .filter_map(|word| word.rsplit_once(':'))
+        .any(|(_, p)| p.parse::<u16>().ok() == Some(port))
 }
 
 /// A transport naming a non-loopback address behind a local daemon's
@@ -558,13 +588,22 @@ mod tests {
 
     const MANAGER: &str = "antelope-manager-server.service";
     const UA: &str = "ua-mixer-daemon.service";
+    const UA1: &str = "ua-mixer-daemon@1.service";
 
     fn host(manager: &str, galaxy0: bool) -> HostSense {
         HostSense {
-            units: vec![unit(MANAGER, manager), unit(UA, "active")],
-            nodes: [("/dev/galaxy0", galaxy0), ("/dev/ua_apollo0", true)]
-                .into_iter()
-                .collect(),
+            units: vec![
+                unit(MANAGER, manager),
+                unit(UA, "active"),
+                unit(UA1, "active"),
+            ],
+            nodes: [
+                ("/dev/galaxy0", galaxy0),
+                ("/dev/ua_apollo0", true),
+                ("/dev/ua_apollo1", true),
+            ]
+            .into_iter()
+            .collect(),
         }
     }
 
@@ -599,6 +638,28 @@ mod tests {
 
     fn target(family: &str) -> &'static Target {
         TARGETS.iter().find(|t| t.family == family).unwrap()
+    }
+
+    #[test]
+    fn an_unplugged_second_apollo_never_restarts_the_first_apollos_daemon() {
+        // The Twin unplugged (2026-12-21): its entry was never found (no
+        // transport), its daemon is dead and /dev/ua_apollo1 is gone.
+        let mut devices = rig(DeviceLinkState::Online);
+        devices.push(device(
+            "twin",
+            "uaudio-apollo",
+            DeviceLinkState::NotFound,
+            "",
+        ));
+        let mut h = host("active", true);
+        h.units.retain(|u| u.unit != UA1);
+        h.units.push(unit(UA1, "inactive"));
+        h.nodes.insert("/dev/ua_apollo1", false);
+        assert_eq!(diagnose(target("apollo"), &devices, &h), None);
+        assert_eq!(
+            diagnose(target("apollo-1"), &devices, &h),
+            Some(Problem::NodeMissing("/dev/ua_apollo1"))
+        );
     }
 
     #[test]
