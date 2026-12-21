@@ -132,3 +132,16 @@ fn parse_metadata_line(line: &str) -> Option<(&str, &str)> {
     };
     Some((quoted("key:'")?, quoted("value:'")?))
 }
+
+/// The whole graph as `pw-dump` prints it (JSON); empty when `pw-dump`
+/// is missing or fails. Read-only.
+#[must_use]
+pub(crate) fn pw_dump() -> String {
+    Command::new("pw-dump")
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
