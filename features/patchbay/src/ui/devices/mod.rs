@@ -1354,24 +1354,26 @@ mod writer_tests {
         shown
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_write_for_a_device_no_longer_shown_is_dropped() {
-        let dir = tempfile::tempdir().unwrap();
-        let client = engine_client_for_test(dir.path()).await;
-        let doc = dioxus_test::render(SwitchingConsole)
-            .with_root_context(PatchbayHandle(Arc::new(client)))
-            .build();
-        // The deferred write, after the switch: dropped, so the engine
-        // never answers it.
-        doc.query("#stale").click().await.unwrap();
-        // An in-process engine answers in milliseconds; a second of
-        // nothing is the drop.
-        assert_eq!(error_shown(&doc, 50).await, "", "the stale write was sent");
-        // A writer from this render, for the device now shown, still
-        // reaches the engine (which has no such device: its answer).
-        doc.query("#current").click().await.unwrap();
-        let error = error_shown(&doc, 250).await;
-        assert!(error.starts_with("mixer/1/level: "), "{error:?}");
+    #[test]
+    fn a_write_for_a_device_no_longer_shown_is_dropped() {
+        crate::server::runtime().unwrap().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let client = engine_client_for_test(dir.path()).await;
+            let doc = dioxus_test::render(SwitchingConsole)
+                .with_root_context(PatchbayHandle(Arc::new(client)))
+                .build();
+            // The deferred write, after the switch: dropped, so the engine
+            // never answers it.
+            doc.query("#stale").click().await.unwrap();
+            // An in-process engine answers in milliseconds; a second of
+            // nothing is the drop.
+            assert_eq!(error_shown(&doc, 50).await, "", "the stale write was sent");
+            // A writer from this render, for the device now shown, still
+            // reaches the engine (which has no such device: its answer).
+            doc.query("#current").click().await.unwrap();
+            let error = error_shown(&doc, 250).await;
+            assert!(error.starts_with("mixer/1/level: "), "{error:?}");
+        });
     }
 
     fn shown() -> DeviceView {
@@ -1395,43 +1397,45 @@ mod writer_tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_consoles_writer_reaches_the_engine_for_the_device_shown() {
-        let dir = tempfile::tempdir().unwrap();
-        // SAFETY: before the backend (or anything else in this test's
-        // process: nextest runs each test in its own) reads them.
-        unsafe {
-            std::env::set_var("PATCHBAY_CONFIG", dir.path().join("patchbay.styx"));
-            std::env::set_var("PATCHBAY_DEVICES", "off");
-            std::env::set_var("PATCHBAY_PIPEWIRE", "off");
-        }
-        let backend = crate::server::PatchbayBackend::new();
-        let scope = architect::Scope::new();
-        let server = architect::LocalServer::serve(backend.router(), Arc::clone(&scope));
-        let client = PatchbayServiceClient::new(server.caller().await.unwrap());
-        let doc = dioxus_test::render(WritingConsole)
-            .with_root_context(PatchbayHandle(Arc::new(client)))
-            .build();
-        doc.query("button").click().await.unwrap();
-        // The engine answers: no such device, on the page's error bar.
-        let mut shown_error = String::new();
-        for _ in 0..100 {
-            let _ = doc.pump().await;
-            shown_error = doc
-                .query("[data-error]")
-                .immediately()
-                .unwrap()
-                .attribute("data-error")
-                .unwrap_or_default();
-            if !shown_error.is_empty() {
-                break;
+    #[test]
+    fn a_consoles_writer_reaches_the_engine_for_the_device_shown() {
+        crate::server::runtime().unwrap().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            // SAFETY: before the backend (or anything else in this test's
+            // process: nextest runs each test in its own) reads them.
+            unsafe {
+                std::env::set_var("PATCHBAY_CONFIG", dir.path().join("patchbay.styx"));
+                std::env::set_var("PATCHBAY_DEVICES", "off");
+                std::env::set_var("PATCHBAY_PIPEWIRE", "off");
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(
-            shown_error.starts_with("mixer/1/level: "),
-            "{shown_error:?}"
-        );
+            let backend = crate::server::PatchbayBackend::new();
+            let scope = architect::Scope::new();
+            let server = architect::LocalServer::serve(backend.router(), Arc::clone(&scope));
+            let client = PatchbayServiceClient::new(server.caller().await.unwrap());
+            let doc = dioxus_test::render(WritingConsole)
+                .with_root_context(PatchbayHandle(Arc::new(client)))
+                .build();
+            doc.query("button").click().await.unwrap();
+            // The engine answers: no such device, on the page's error bar.
+            let mut shown_error = String::new();
+            for _ in 0..100 {
+                let _ = doc.pump().await;
+                shown_error = doc
+                    .query("[data-error]")
+                    .immediately()
+                    .unwrap()
+                    .attribute("data-error")
+                    .unwrap_or_default();
+                if !shown_error.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(
+                shown_error.starts_with("mixer/1/level: "),
+                "{shown_error:?}"
+            );
+        });
     }
 }
 
@@ -1542,44 +1546,46 @@ mod lane_tests {
         seen
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_view_opens_its_familys_section_by_kind_and_hears_when_the_engine_has_none() {
-        let dir = tempfile::tempdir().unwrap();
-        // SAFETY: before the backend reads them (nextest runs each test
-        // in a process of its own).
-        unsafe {
-            std::env::set_var("PATCHBAY_CONFIG", dir.path().join("patchbay.styx"));
-            std::env::set_var("PATCHBAY_DEVICES", "off");
-            std::env::set_var("PATCHBAY_PIPEWIRE", "off");
-            std::env::set_var("PATCHBAY_LAN", "off");
-        }
-        let _ = crate::family::register(Arc::new(ProbeFamily));
-        let backend = crate::server::PatchbayBackend::new();
-        let scope = architect::Scope::new();
-        let server = Arc::new(architect::LocalServer::serve(
-            backend.router(),
-            Arc::clone(&scope),
-        ));
-        let client = PatchbayServiceClient::new(server.caller().await.unwrap());
-        let lanes = crate::lanes::Lanes::Local(Arc::clone(&server));
+    #[test]
+    fn a_view_opens_its_familys_section_by_kind_and_hears_when_the_engine_has_none() {
+        crate::server::runtime().unwrap().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            // SAFETY: before the backend reads them (nextest runs each test
+            // in a process of its own).
+            unsafe {
+                std::env::set_var("PATCHBAY_CONFIG", dir.path().join("patchbay.styx"));
+                std::env::set_var("PATCHBAY_DEVICES", "off");
+                std::env::set_var("PATCHBAY_PIPEWIRE", "off");
+                std::env::set_var("PATCHBAY_LAN", "off");
+            }
+            let _ = crate::family::register(Arc::new(ProbeFamily));
+            let backend = crate::server::PatchbayBackend::new();
+            let scope = architect::Scope::new();
+            let server = Arc::new(architect::LocalServer::serve(
+                backend.router(),
+                Arc::clone(&scope),
+            ));
+            let client = PatchbayServiceClient::new(server.caller().await.unwrap());
+            let lanes = crate::lanes::Lanes::Local(Arc::clone(&server));
 
-        let here = dioxus_test::render(ProbeKind)
-            .with_root_context(PatchbayHandle(Arc::new(client.clone())))
-            .with_root_context(crate::ui::hosts::SectionLanes(lanes.clone()))
-            .build();
-        assert_eq!(
-            shown(&here, |_, word| !word.is_empty()).await,
-            ("ready".to_owned(), "from-the-section".to_owned())
-        );
+            let here = dioxus_test::render(ProbeKind)
+                .with_root_context(PatchbayHandle(Arc::new(client.clone())))
+                .with_root_context(crate::ui::hosts::SectionLanes(lanes.clone()))
+                .build();
+            assert_eq!(
+                shown(&here, |_, word| !word.is_empty()).await,
+                ("ready".to_owned(), "from-the-section".to_owned())
+            );
 
-        let absent = dioxus_test::render(AbsentKind)
-            .with_root_context(PatchbayHandle(Arc::new(client)))
-            .with_root_context(crate::ui::hosts::SectionLanes(lanes))
-            .build();
-        assert_eq!(
-            shown(&absent, |state, _| state != "asking").await,
-            ("not-here".to_owned(), String::new())
-        );
-        drop((scope, backend));
+            let absent = dioxus_test::render(AbsentKind)
+                .with_root_context(PatchbayHandle(Arc::new(client)))
+                .with_root_context(crate::ui::hosts::SectionLanes(lanes))
+                .build();
+            assert_eq!(
+                shown(&absent, |state, _| state != "asking").await,
+                ("not-here".to_owned(), String::new())
+            );
+            drop((scope, backend));
+        });
     }
 }
