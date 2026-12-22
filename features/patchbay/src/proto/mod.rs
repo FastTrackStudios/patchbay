@@ -10,6 +10,7 @@
 
 mod changes;
 mod devices;
+mod flow;
 mod mixes;
 mod naming;
 mod rig;
@@ -20,6 +21,7 @@ pub mod services;
 
 pub use changes::*;
 pub use devices::*;
+pub use flow::*;
 pub use mixes::*;
 pub use naming::*;
 pub use rig::*;

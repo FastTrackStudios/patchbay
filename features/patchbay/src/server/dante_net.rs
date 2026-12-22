@@ -5,6 +5,8 @@
 //! and remembers device endpoints between calls.
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use crate::dante::{DanteControl, DanteDeviceState, Endpoint, InfernoControl};
 use crate::proto::{DanteChannel, DanteDevice, DanteSubscription, PatchbayError};
@@ -16,6 +18,20 @@ use parking_lot::Mutex;
 pub(crate) struct DanteEndpoints {
     control: InfernoControl,
     map: Mutex<HashMap<String, Endpoint>>,
+    /// The last scan and when it ended.
+    scanned: Mutex<Option<(Instant, Vec<DanteDevice>)>>,
+    /// Someone is already refreshing an aged scan in the background.
+    pub refreshing: AtomicBool,
+}
+
+/// How old a scan may get before a reader that didn't wait for one asks
+/// for the next.
+const SCAN_AGES: Duration = Duration::from_secs(30);
+
+/// The last scan, for a reader that can't wait seconds for a new one.
+pub(crate) struct LastScan {
+    pub devices: Vec<DanteDevice>,
+    pub aged: bool,
 }
 
 fn internal(e: &crate::dante::DanteError) -> PatchbayError {
@@ -87,7 +103,18 @@ impl DanteEndpoints {
                 map.insert(d.endpoint.name.clone(), d.endpoint.clone());
             }
         }
-        Ok(found.into_iter().map(to_proto).collect())
+        let devices: Vec<DanteDevice> = found.into_iter().map(to_proto).collect();
+        *self.scanned.lock() = Some((Instant::now(), devices.clone()));
+        Ok(devices)
+    }
+
+    /// What the last [`Self::network`] found, if there was one.
+    pub fn last(&self) -> Option<LastScan> {
+        let (at, devices) = self.scanned.lock().clone()?;
+        Some(LastScan {
+            devices,
+            aged: at.elapsed() > SCAN_AGES,
+        })
     }
 
     pub async fn subscribe(

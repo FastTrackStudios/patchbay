@@ -321,17 +321,18 @@ where
         .map_err(|e| format!("patchbay engine task: {e}"))
 }
 
+/// Worker stack size of every runtime that serves the engine's RPC, tests
+/// included (run those on [`runtime`], not `#[tokio::test]`). A debug build
+/// gives each method's arm of the generated dispatcher its own stack slots,
+/// about 14 KiB each, so its one frame grows with the method count: 1.8 MiB
+/// at 130 methods, against tokio's 2 MiB default.
+pub const RUNTIME_STACK: usize = 8 << 20;
+
 /// The process's one engine runtime, made on first use. Every engine,
 /// join attempt and call runs on it, so a failed start costs nothing.
 ///
 /// # Errors
 /// It could not be built (once; later calls get the same error).
-/// Worker stack size for the engine runtimes. The RPC dispatch future
-/// is as large as its largest method's future, and with the journal,
-/// scenes and clock methods together it overflows tokio's 2 MiB default
-/// in debug builds (the extension test's `PATCHBAY_NOW` call did).
-pub const RUNTIME_STACK: usize = 8 << 20;
-
 pub fn runtime() -> Result<&'static tokio::runtime::Runtime, EngineError> {
     static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     RUNTIME

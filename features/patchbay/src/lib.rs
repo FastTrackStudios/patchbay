@@ -24,6 +24,8 @@ pub mod proto;
 pub mod report;
 #[cfg(feature = "server")]
 pub mod server;
+#[cfg(feature = "server")]
+pub mod topology;
 #[cfg(feature = "ui")]
 pub mod ui;
 

@@ -12,7 +12,8 @@
 //! ```
 //!
 //! Writes `<dir>/route.png`, `mix.png`, `scenes.png`, `settings.png`
-//! (`PATCHBAY_SHOT_VIEWS=route,mix` picks). The page is native (Blitz's
+//! (`PATCHBAY_SHOT_VIEWS=route,mix` picks;
+//! `PATCHBAY_SHOT_FOLLOW=galaxy32/ADAT_IN0:1` follows a signal in Flow). The page is native (Blitz's
 //! sheet on) and saves nothing, so a shot never writes preferences.
 //!
 //! `--window` opens the first view in a Blitz window of exactly W×H
@@ -214,6 +215,14 @@ fn Shot() -> Element {
             });
         }
         patchbay::ui::show(VIEW.with(std::cell::Cell::get));
+    });
+    // Flow, following something: a point id or a source's name. Once the
+    // engine is live: going live forgets what was selected before.
+    use_future(|| async {
+        patchbay::ui::sleep_secs(1).await;
+        if let Ok(target) = std::env::var("PATCHBAY_SHOT_FOLLOW") {
+            patchbay::ui::follow(&target);
+        }
     });
     rsx! {
         // Real `<style>` nodes: `document::Style` routes through the

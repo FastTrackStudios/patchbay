@@ -190,8 +190,7 @@ fn toggle_expanded(axis: &str, dev: &str, now: bool) {
 }
 
 /// Subscription of `rx_dev`'s channel `rx_ch` if any: (`tx_device`,
-/// `tx_channel_name`, healthy). Healthy ARC statuses: 1 (inferno-aoip's
-/// "connected"), 9 (Dante dynamic/unicast), 14 (Dante static/multicast).
+/// `tx_channel_name`, connected).
 fn sub_of(rx_dev: &DanteDevice, rx_ch: u32) -> Option<(&str, &str, bool)> {
     rx_dev
         .subscriptions
@@ -201,7 +200,7 @@ fn sub_of(rx_dev: &DanteDevice, rx_ch: u32) -> Option<(&str, &str, bool)> {
             (
                 s.tx_device.as_str(),
                 s.tx_channel.as_str(),
-                matches!(s.status, 1 | 9 | 14),
+                s.is_connected(),
             )
         })
 }
@@ -308,7 +307,8 @@ fn apply_route(
                         rx_channel: *rx_channel,
                         tx_channel: tx_channel.clone(),
                         tx_device: tx_device.clone(),
-                        status: 1,
+                        // Shown as connected until the next scan says.
+                        status: 9,
                     });
                 }
             }

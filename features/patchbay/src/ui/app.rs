@@ -8,6 +8,7 @@ use dioxus::prelude::*;
 
 use crate::proto::DeviceSummary;
 use crate::ui::devices::{self, KIND_SYSTEM};
+use crate::ui::flow::FlowView;
 use crate::ui::hosts;
 use crate::ui::icons::{ContextIcon, Mark, ViewIcon};
 use crate::ui::pages::{MixPage, RoutePage};
@@ -88,6 +89,7 @@ fn Workspace() -> Element {
                             View::Route | View::Mix if connect => rsx! { ConnectView {} },
                             View::Route => rsx! { RoutePage {} },
                             View::Mix => rsx! { MixPage {} },
+                            View::Flow => rsx! { FlowView {} },
                             View::Scenes => rsx! { ScenesView {} },
                             View::Settings => rsx! { SettingsView {} },
                         }

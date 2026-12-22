@@ -1,0 +1,124 @@
+/* Flow: the studio's signal path. Cards and wires are laid out in Rust
+   (ui/flow/layout.rs) on fixed pixel geometry, so sizes inside a card
+   are literal here, like the graph's. */
+
+/* A source's colour: set on anything that is, or carries, that source. */
+.src-0 { --src: #ff9f43; } .src-1 { --src: #4fc3f7; }
+.src-2 { --src: #81c784; } .src-3 { --src: #f06292; }
+.src-4 { --src: #ffd54f; } .src-5 { --src: #ba68c8; }
+.src-6 { --src: #4dd0b8; } .src-7 { --src: #a1887f; }
+
+.flow-split { display: flex; flex: 1; min-height: 0; }
+.flow-scroll { min-width: 0; }
+.flow-wait { padding: var(--s6) var(--gutter); }
+.flow-world { position: relative; }
+.flow-col {
+  position: absolute; top: 12px; font-size: 11px; font-weight: 650;
+  letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted);
+}
+.flow-wires { position: absolute; left: 0; top: 0; pointer-events: none; }
+.flow-wire { pointer-events: stroke; transition: opacity var(--dur) var(--ease); }
+.flow-wire.broken { stroke: var(--danger); }
+.flow-wire:is(.src-0,.src-1,.src-2,.src-3,.src-4,.src-5,.src-6,.src-7) { stroke: var(--src); }
+.flow-world.following .flow-wire:not(.broken):not([class*="src-"]):not(.stopped) { stroke: var(--accent-2); }
+
+.flow-card {
+  position: absolute; overflow: hidden; background: var(--raised);
+  border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow-card);
+}
+.flow-card.dim { opacity: 0.28; }
+.flow-card.dim:hover { opacity: 0.8; }
+.flow-card.source { border-color: var(--src); }
+.flow-card.source.on { box-shadow: var(--shadow-card), 0 0 0 2px var(--src); }
+.flow-head {
+  display: flex; align-items: center; gap: 8px; padding: 0 10px; box-sizing: border-box;
+  background: var(--raised-2); cursor: pointer; user-select: none; -webkit-user-select: none;
+}
+.flow-head:hover { background: var(--row-hover); }
+.flow-titles { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.flow-title {
+  flex: 1; min-width: 0; font-size: 12px; font-weight: 600; color: var(--text-hi);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.flow-titles .flow-title { flex: none; }
+.flow-sub {
+  font-size: 10px; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.flow-count { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.flow-swatch { width: 10px; height: 10px; border-radius: 3px; background: var(--src); flex: 0 0 auto; }
+.flow-fault {
+  font-size: 10px; font-weight: 650; padding: 1px 6px; border-radius: 8px;
+  color: var(--danger-text); background: var(--danger-a15);
+}
+
+.flow-line { display: flex; }
+.flow-row {
+  display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; box-sizing: border-box;
+  padding: 0 8px; font-size: 11px; color: var(--text-2); cursor: pointer;
+  white-space: nowrap; user-select: none; -webkit-user-select: none;
+}
+.flow-row:hover { background: var(--row-hover); color: var(--text-hi); }
+.flow-row.left { border-right: 1px solid var(--divider); }
+.flow-row.named .flow-name { color: var(--text-hi); }
+.flow-row.on { background: var(--accent-bg); color: var(--accent-text); }
+.flow-row.on .flow-name { color: var(--accent-text); }
+.flow-row.picked { background: var(--accent-a25); }
+.flow-row.fault .flow-num, .flow-row.fault .flow-name { color: var(--danger-text); }
+.flow-row.muted .flow-name { color: var(--muted-2); }
+.flow-row.missing { opacity: 0.55; font-style: italic; }
+.flow-num {
+  flex: 0 0 auto; min-width: 16px; font-size: 9px; color: var(--muted-2);
+  font-variant-numeric: tabular-nums;
+}
+.flow-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.flow-from { color: var(--muted); font-size: 10px; overflow: hidden; text-overflow: ellipsis; }
+.flow-mute { font-size: 9px; color: var(--warn); }
+.flow-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--src); flex: 0 0 auto; }
+.flow-more {
+  display: flex; align-items: center; padding: 0 8px; font-size: 10px;
+  color: var(--muted); cursor: pointer;
+}
+.flow-more:hover { color: var(--text); }
+
+/* ── the panel beside it ─────────────────────────────────────────── */
+.flow-side {
+  flex: 0 0 300px; box-sizing: border-box; overflow-y: auto; padding: var(--s5);
+  border-left: 1px solid var(--divider); background: var(--surface);
+}
+.flow-search { width: 100%; box-sizing: border-box; }
+.flow-block { padding: var(--s5) 0; border-bottom: 1px solid var(--line); }
+.flow-block:last-child { border-bottom: none; }
+.flow-block .section-label { margin: 0 0 var(--s3); }
+.flow-block .dim-note { margin: 0 0 var(--s3); }
+.flow-heading { margin: 0 0 var(--s2); font-size: var(--fs-4); font-weight: 650; color: var(--text-hi); }
+.flow-hit {
+  display: flex; flex-direction: column; align-items: stretch; gap: 1px; width: 100%;
+  box-sizing: border-box; text-align: left; padding: var(--s2) var(--s3);
+  background: none; border: none; border-radius: var(--s2); color: var(--text-2);
+  font-size: var(--fs-2); cursor: pointer;
+}
+.flow-hit:hover { background: var(--row-hover); color: var(--text-hi); }
+.flow-hit .flow-from { font-size: var(--fs-1); white-space: nowrap; }
+.flow-reason { margin: 0 0 var(--s2); color: var(--danger-text); font-size: var(--fs-2); }
+.flow-why { margin-bottom: var(--s4); }
+.flow-stop { display: flex; flex-direction: column; margin: 0 0 var(--s3); font-size: var(--fs-2); color: var(--text-2); }
+.flow-stop .flow-from { font-size: var(--fs-1); color: var(--warn); }
+.flow-stop.broken .flow-from { color: var(--danger-text); }
+.flow-actions { display: flex; gap: var(--s3); margin-top: var(--s4); }
+.flow-colors { display: flex; gap: var(--s3); margin: var(--s4) 0; }
+.flow-color {
+  width: 20px; height: 20px; padding: 0; border-radius: 50%; cursor: pointer;
+  background: var(--src); border: 2px solid transparent;
+}
+.flow-color.on { border-color: var(--hi); }
+.flow-member { display: flex; align-items: center; gap: var(--s3); margin-bottom: var(--s3); }
+.flow-member .flow-from { flex: 1; min-width: 0; white-space: nowrap; }
+.flow-role { flex: 0 0 84px; width: 84px; }
+.flow-block .textfield { box-sizing: border-box; }
+.flow-carries { margin: 0 var(--s2) var(--s2) 0; }
+
+@media (max-width: 760px) {
+  .flow-split { flex-direction: column; }
+  .flow-side { flex: 0 0 42%; border-left: none; border-top: 1px solid var(--divider); }
+}

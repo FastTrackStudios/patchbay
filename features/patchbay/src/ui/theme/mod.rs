@@ -14,6 +14,7 @@ pub const CSS: &str = concat!(
     include_str!("mixes.css"),
     include_str!("devices.css"),
     include_str!("settings.css"),
+    include_str!("flow.css"),
     include_str!("views.css"),
 );
 

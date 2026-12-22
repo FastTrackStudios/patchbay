@@ -279,6 +279,15 @@ pub trait DeviceFamily: Send + Sync + 'static {
     fn port_namer(&self) -> Option<Arc<dyn crate::naming::PortNamer>> {
         None
     }
+
+    /// How one of its devices is wired inside, for the signal-flow graph
+    /// ([`crate::topology`]): its mixers and inserts, which groups are
+    /// its Dante ports, and which the computer records and plays.
+    /// Derived from the state given, read only. The default knows
+    /// nothing: inputs, crosspoints, outputs.
+    fn topology(&self, _view: &crate::proto::DeviceView) -> crate::topology::DeviceTopology {
+        crate::topology::DeviceTopology::default()
+    }
 }
 
 /// The families the hub runs over, in registration order (which is the
@@ -322,6 +331,23 @@ impl Families {
     #[must_use]
     pub(crate) fn find(&self, kind: &str) -> Option<&Arc<dyn DeviceFamily>> {
         self.list.iter().find(|f| f.kind() == kind)
+    }
+
+    /// `kind`'s account of a device's inside; nothing known when the kind
+    /// has no family or asking panicked.
+    pub(crate) fn topology(
+        &self,
+        kind: &str,
+        view: &crate::proto::DeviceView,
+    ) -> crate::topology::DeviceTopology {
+        let Some(family) = self.find(kind) else {
+            return crate::topology::DeviceTopology::default();
+        };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| family.topology(view)))
+            .unwrap_or_else(|_| {
+                tracing::warn!(kind, "patchbay: a device family's topology() panicked");
+                crate::topology::DeviceTopology::default()
+            })
     }
 
     /// Every registered kind, in order.

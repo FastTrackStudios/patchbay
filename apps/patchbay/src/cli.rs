@@ -10,6 +10,7 @@
 mod cli_bus;
 mod cli_changes;
 mod cli_device;
+mod cli_flow;
 mod cli_meters;
 mod cli_mix;
 mod cli_names;
@@ -128,6 +129,15 @@ enum Cmd {
     Bus {
         #[command(subcommand)]
         cmd: cli_bus::BusCmd,
+    },
+    /// Follow a signal through the whole rig: devices, Dante, drivers and
+    /// `PipeWire`. See `patchbay trace --help`.
+    Trace(cli_flow::TraceArgs),
+    /// Name what you're recording and the channels that are it ("Acoustic
+    /// guitar" = two mics and a DI). See `patchbay source --help`.
+    Source {
+        #[command(subcommand)]
+        cmd: cli_flow::SourceCmd,
     },
     /// Rig scenes: the clock, a snapshot per device, the input buses, the
     /// named routes and the links under one name. `scene diff` before
@@ -727,7 +737,7 @@ fn print_dante_health(
         let unhealthy = device
             .subscriptions
             .iter()
-            .filter(|subscription| subscription.status != 1)
+            .filter(|subscription| !subscription.is_connected())
             .count();
         println!(
             "  {} @ {} — {} tx / {} rx / {} sub(s), {} unhealthy{}",
@@ -869,6 +879,18 @@ async fn run() -> eyre::Result<()> {
                 );
                 println!("use `patchbay nodes`, `patchbay ports <node>`, or `patchbay links`");
             }
+        }
+        Cmd::Trace(args) => {
+            if cli.local {
+                cli_device::settle_local(&c).await;
+            }
+            Box::pin(cli_flow::trace(&c, args, cli.json)).await?;
+        }
+        Cmd::Source { cmd } => {
+            if cli.local {
+                cli_device::settle_local(&c).await;
+            }
+            Box::pin(cli_flow::source(&c, cmd, cli.json)).await?;
         }
         Cmd::Scene { cmd } => {
             if cli.local {
