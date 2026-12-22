@@ -12,6 +12,7 @@ mod canvas;
 mod dante_grid;
 mod devices;
 mod families;
+mod flow;
 mod history;
 mod hosts;
 mod icons;
@@ -50,6 +51,7 @@ pub mod kit {
 #[cfg(feature = "server")]
 pub(crate) use families::kinds as family_view_kinds;
 pub use families::{FamilyViews, register as register_family_views};
+pub use flow::follow;
 pub use hosts::{Dialer, EngineLink, Shell};
 pub use page::{Page, PageFuture};
 pub use state::View;

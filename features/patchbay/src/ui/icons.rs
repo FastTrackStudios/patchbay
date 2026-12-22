@@ -38,6 +38,14 @@ pub fn ViewIcon(view: View) -> Element {
                     rect { x: "9.8", y: "6.5", width: "4.4", height: "3.4", rx: "1", fill: "currentColor", stroke: "none" }
                     rect { x: "15.8", y: "10.5", width: "4.4", height: "3.4", rx: "1", fill: "currentColor", stroke: "none" }
                 },
+                // One source branching to three places.
+                View::Flow => rsx! {
+                    circle { cx: "4.5", cy: "12", r: "2" }
+                    circle { cx: "19.5", cy: "5", r: "2" }
+                    circle { cx: "19.5", cy: "12", r: "2" }
+                    circle { cx: "19.5", cy: "19", r: "2" }
+                    path { d: "M6.5 12h11M8.5 12c4 0 4-7 9-7M8.5 12c4 0 4 7 9 7" }
+                },
                 // A stack of saved states.
                 View::Scenes => rsx! {
                     path { d: "M12 3.5 3 8l9 4.5L21 8z" }

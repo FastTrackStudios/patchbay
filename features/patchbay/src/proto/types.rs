@@ -707,8 +707,19 @@ pub struct DanteSubscription {
     pub tx_channel: String,
     /// Subscribed-to TX device name.
     pub tx_device: String,
-    /// Raw ARC subscription status (`1` = healthy).
+    /// Raw ARC subscription status ([`Self::is_connected`]).
     pub status: u32,
+}
+
+impl DanteSubscription {
+    /// Audio arrives: ARC status 9 (dynamic, unicast), 10 (static) or 14
+    /// (manual). **1 is not one of them**: it is *unresolved*, what a
+    /// receiver reports while its transmitter or channel can't be found
+    /// (Audinate hardware and Inferno alike).
+    #[must_use]
+    pub const fn is_connected(&self) -> bool {
+        matches!(self.status, 9 | 10 | 14)
+    }
 }
 
 /// A Dante device with its channel lists + live subscriptions.

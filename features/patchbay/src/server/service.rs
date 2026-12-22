@@ -35,6 +35,7 @@ use crate::server::settle::{Burst, Settle};
 use crate::server::store::GraphStore;
 use crate::server::telemetry as tel;
 
+mod flow;
 mod scenes;
 
 /// How often the `pw-dump` poller samples live node state.
@@ -1932,6 +1933,25 @@ impl PatchbayService for PatchbayBackend {
 
     async fn delete_scene(&self, name: String) -> Result<(), PatchbayError> {
         self.scene_delete(name).await
+    }
+
+    async fn flow_graph(&self, rescan: bool) -> Result<crate::proto::FlowGraph, PatchbayError> {
+        self.flow_now(rescan).await
+    }
+
+    async fn list_sources(&self) -> Result<Vec<crate::proto::SignalSource>, PatchbayError> {
+        Ok(self.inner.presets.sources())
+    }
+
+    async fn save_source(
+        &self,
+        source: crate::proto::SignalSource,
+    ) -> Result<crate::proto::SignalSource, PatchbayError> {
+        self.source_save(source)
+    }
+
+    async fn delete_source(&self, name: String) -> Result<(), PatchbayError> {
+        self.source_delete(&name)
     }
 
     async fn port_names(

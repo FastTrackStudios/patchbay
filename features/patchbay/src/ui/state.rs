@@ -110,6 +110,8 @@ pub enum View {
     Route,
     /// Levels: host mixes, a console's channel strips, a device's mixers.
     Mix,
+    /// The whole rig as one picture: any input followed to every output.
+    Flow,
     /// Everything that can be saved and put back — across every device.
     Scenes,
     /// Appearance, permissions, the driver, the network, the graph clock.
@@ -118,13 +120,19 @@ pub enum View {
 
 impl View {
     /// Rail order, top to bottom.
-    pub const ALL: [Self; 4] = [Self::Route, Self::Mix, Self::Scenes, Self::Settings];
+    pub const ALL: [Self; 5] = [
+        Self::Route,
+        Self::Mix,
+        Self::Flow,
+        Self::Scenes,
+        Self::Settings,
+    ];
 
     /// Views that sit at the bottom of the rail, away from the ones you
     /// work in — they aren't about the current device.
     #[must_use]
     pub const fn is_utility(self) -> bool {
-        matches!(self, Self::Scenes | Self::Settings)
+        matches!(self, Self::Flow | Self::Scenes | Self::Settings)
     }
 
     #[must_use]
@@ -132,6 +140,7 @@ impl View {
         match self {
             Self::Route => "Route",
             Self::Mix => "Mix",
+            Self::Flow => "Flow",
             Self::Scenes => "Scenes",
             Self::Settings => "Settings",
         }
@@ -143,6 +152,7 @@ impl View {
         match self {
             Self::Route => "Where signals go, on the current device",
             Self::Mix => "Levels and mixes, on the current device",
+            Self::Flow => "The whole studio's signal flow: follow any input to every output",
             Self::Scenes => "Saved states for every device: presets, snapshots, the Dante network",
             Self::Settings => "Appearance, permissions, the driver, the network, the graph clock",
         }

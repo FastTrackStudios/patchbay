@@ -193,16 +193,13 @@ pub fn add_dante_issues(
             ));
         }
         for subscription in &device.subscriptions {
-            // ARC codes for a working subscription: 1 (what Inferno reports),
-            // 9 dynamic / 10 static (Audinate hardware: x16D, Galaxy, TF),
-            // 14 manual. Same set as inferno-net's `subscription_is_active`.
-            if !matches!(subscription.status, 1 | 9 | 10 | 14) {
+            if !subscription.is_connected() {
                 issues.push(issue(
                     "error",
                     "dante_subscription_unhealthy",
                     format!("{}:rx{}", device.name, subscription.rx_channel),
                     format!(
-                        "subscription to {}@{} has ARC status {} (healthy: 1, 9 dynamic, 10 static, 14 manual)",
+                        "subscription to {}@{} has ARC status {} (connected: 9 dynamic, 10 static, 14 manual; 1 = its source was not found)",
                         subscription.tx_channel, subscription.tx_device, subscription.status
                     ),
                     Some("compare with the saved snapshot, then run `patchbay dante repair --apply-config`"),

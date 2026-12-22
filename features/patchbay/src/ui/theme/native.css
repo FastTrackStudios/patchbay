@@ -18,7 +18,7 @@
 /* Scrolling panes. */
 .rail, .side-panel, .channel-list, .mix-list, .picker-list,
 .devices-scroll, .inspector.docked .console { overflow-y: scroll; }
-.view-body, .dante-scroll, .mix-main, .afx-scroll, .router-scroll { overflow: scroll; }
+.view-body, .flow-side, .dante-scroll, .mix-main, .afx-scroll, .router-scroll { overflow: scroll; }
 .statusbar, .toolbar, .mix-strips, .dev-strips, .snap-report { overflow-x: scroll; }
 
 /* Overlays, against the root. */

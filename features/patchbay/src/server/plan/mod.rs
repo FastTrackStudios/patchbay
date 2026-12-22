@@ -22,6 +22,7 @@ pub(crate) mod buses;
 pub(crate) mod changes;
 pub(crate) mod cycles;
 pub(crate) mod devices;
+pub(crate) mod flow;
 pub(crate) mod pairing;
 pub(crate) mod presets;
 pub(crate) mod routes;

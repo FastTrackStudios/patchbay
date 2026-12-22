@@ -159,6 +159,19 @@ impl DeviceFamily for ApolloFamily {
     fn port_namer(&self) -> Option<std::sync::Arc<dyn patchbay::naming::PortNamer>> {
         Some(std::sync::Arc::new(crate::ApolloNamer))
     }
+
+    /// The matrix's DAW and Dante groups. The console's own monitor mix
+    /// (input strips into the monitor outputs) is not a crosspoint and is
+    /// not here.
+    fn topology(&self, _view: &patchbay::proto::DeviceView) -> patchbay::topology::DeviceTopology {
+        patchbay::topology::DeviceTopology {
+            dante_rx: vec!["IN.Dante".to_owned()],
+            dante_tx: vec!["OUT.Dante".to_owned()],
+            capture: vec![crate::apollo::routes::DAW_IN.to_owned()],
+            playback: vec![crate::apollo::routes::DAW_OUT.to_owned()],
+            ..patchbay::topology::DeviceTopology::default()
+        }
+    }
 }
 
 /// `host` / `host:port` (default port 4710).

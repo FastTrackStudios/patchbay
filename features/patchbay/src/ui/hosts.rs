@@ -300,6 +300,7 @@ fn reset() {
     crate::ui::devices::reset();
     crate::ui::now::reset();
     crate::ui::mixes::reset();
+    crate::ui::flow::reset();
     crate::ui::scenes::reset();
     crate::ui::settings::reset();
     crate::ui::dante_grid::reset();

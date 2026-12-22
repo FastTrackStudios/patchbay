@@ -85,6 +85,11 @@ struct FileFormat {
     #[serde(default)]
     #[facet(default)]
     scenes: Vec<RigScene>,
+    /// What is being recorded and the channels that are it ("Acoustic
+    /// guitar" = two mics and a DI).
+    #[serde(default)]
+    #[facet(default)]
+    sources: Vec<crate::proto::SignalSource>,
 }
 
 /// Listening address for the RPC + browser remote.
@@ -585,6 +590,28 @@ impl PresetStore {
         self.persist(&data);
     }
 
+    pub fn sources(&self) -> Vec<crate::proto::SignalSource> {
+        self.data.lock().sources.clone()
+    }
+
+    /// Upsert a source (by `name`, case-insensitive).
+    pub fn save_source(&self, source: crate::proto::SignalSource) {
+        let mut data = self.data.lock();
+        upsert_by(&mut data.sources, |s| s.name.to_lowercase(), source);
+        self.persist(&data);
+    }
+
+    /// Forget a source; whether there was one. Its channels stay as they
+    /// are.
+    pub fn delete_source(&self, name: &str) -> bool {
+        let mut data = self.data.lock();
+        let removed = remove_where(&mut data.sources, |s| s.name.eq_ignore_ascii_case(name));
+        if removed {
+            self.persist(&data);
+        }
+        removed
+    }
+
     /// Remove a scene and the device snapshots it owns that no other
     /// scene references, in one persist. Returns the scene removed.
     pub fn delete_scene(&self, name: &str) -> Option<RigScene> {
@@ -1049,6 +1076,14 @@ mod styx_roundtrip {
                 enabled: None,
             }],
             scenes: vec![sample_scene("Tracking"), bare_scene("Clock only")],
+            sources: vec![crate::proto::SignalSource {
+                name: "Acoustic guitar".into(),
+                color: 2,
+                members: vec![crate::proto::SourceMember {
+                    role: "DI".into(),
+                    point: "galaxy32/ADAT_IN0:1".into(),
+                }],
+            }],
         };
 
         let styx = facet_styx::to_string(&original).expect("serialize");

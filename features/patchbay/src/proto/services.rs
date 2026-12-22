@@ -86,6 +86,7 @@ pub mod patchbay_service {
         DeviceChannel, DeviceCrosspoint, DeviceEventWire, DeviceMetersView, DeviceParamValue,
         DeviceRestoreReport, DeviceSnapshotInfo, DeviceSummary, DeviceView, FamilyInfo, ParamView,
     };
+    use crate::proto::flow::{FlowGraph, SignalSource};
     use crate::proto::mixes::{
         AggregateView, AppMeter, HostOverview, HostTargets, MixConfig, MixMeters, MixView,
         VirtualDeviceView, VirtualDevicesStatus,
@@ -729,6 +730,25 @@ pub mod patchbay_service {
         /// Delete a scene and the device snapshots it captured itself
         /// (unless another scene references them).
         async fn delete_scene(&self, name: String) -> Result<(), PatchbayError>;
+
+        // ── Signal flow ──────────────────────────────────────────────
+
+        /// The whole rig as one graph: every device's routing and inside,
+        /// the Dante subscriptions, the driver and the `PipeWire` links,
+        /// with the named sources over it. Follow it with
+        /// [`crate::proto::trace`]. The Dante part comes from the last
+        /// scan; `rescan` waits seconds for a new one. Reads only.
+        async fn flow_graph(&self, rescan: bool) -> Result<FlowGraph, PatchbayError>;
+
+        /// The named sources ("Acoustic guitar" and its channels).
+        async fn list_sources(&self) -> Result<Vec<SignalSource>, PatchbayError>;
+
+        /// Save a source (upsert by name). Changes no routing. Returns it
+        /// as stored.
+        async fn save_source(&self, source: SignalSource) -> Result<SignalSource, PatchbayError>;
+
+        /// Forget a source. Changes no routing.
+        async fn delete_source(&self, name: String) -> Result<(), PatchbayError>;
 
         // ── Derived port names ───────────────────────────────────────
 

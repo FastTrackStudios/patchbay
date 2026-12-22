@@ -81,6 +81,10 @@ impl DeviceFamily for AntelopeGalaxy32Family {
     fn port_namer(&self) -> Option<std::sync::Arc<dyn patchbay::naming::PortNamer>> {
         Some(std::sync::Arc::new(crate::GalaxyNamer))
     }
+
+    fn topology(&self, view: &patchbay::proto::DeviceView) -> patchbay::topology::DeviceTopology {
+        crate::galaxy32::topology::topology(view)
+    }
 }
 
 /// How long Antelope discovery listens for multicast announces.
